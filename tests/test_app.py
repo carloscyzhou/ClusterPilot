@@ -1,0 +1,613 @@
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CLUSTERPILOT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CLUSTERPILOT_DISABLE_BG_LOOPS", "1")
+    monkeypatch.setenv("CLUSTERPILOT_MCP_API_KEY", "")
+
+    import app.config as cfg
+    import app.crypto as crypto
+    import app.database as db
+
+    cfg.DATA_DIR = tmp_path / "data"
+    cfg.UPLOAD_DIR = cfg.DATA_DIR / "uploads"
+    cfg.DB_PATH = cfg.DATA_DIR / "clusterpilot.db"
+    cfg.SECRET_KEY_PATH = cfg.DATA_DIR / ".secret.key"
+    crypto._fernet = None
+    db.DB_PATH = cfg.DB_PATH
+
+    from app.main import app
+
+    with TestClient(app) as tc:
+        yield tc
+
+
+PREFIX = "/clusterpliot"
+
+
+def _login_headers(client: TestClient, username: str = "admin", password: str = "admin123") -> dict:
+    r = client.post(f"{PREFIX}/api/auth/login", json={"username": username, "password": password})
+    assert r.status_code == 200
+    token = r.json()["token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_health_frontend_and_auth_guard(client: TestClient):
+    assert client.get(f"{PREFIX}/api/health").status_code == 200
+    assert "ClusterPilot" in client.get(f"{PREFIX}/").text
+    assert client.get(f"{PREFIX}/static/app.js").status_code == 200
+
+    # Protected routes require login
+    assert client.get(f"{PREFIX}/api/servers").status_code == 401
+    assert client.post(f"{PREFIX}/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 401
+
+    # Default admin login works
+    headers = _login_headers(client)
+    assert client.get(f"{PREFIX}/api/auth/me", headers=headers).json()["role"] == "admin"
+
+
+def test_multi_user_shared_resources_and_audit_logs(client: TestClient):
+    admin_h = _login_headers(client)
+
+    # Public self-registration is disabled
+    r_reg = client.post(
+        f"{PREFIX}/api/auth/register",
+        json={"username": "alice", "password": "alice-pass", "display_name": "Alice"},
+    )
+    assert r_reg.status_code == 403
+
+    # Admin creates member Alice (capital A)
+    r_create = client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "Alice", "password": "alice-pass", "display_name": "Alice", "role": "member"},
+    )
+    assert r_create.status_code == 200
+
+    # Login is case-insensitive ('alice' logs into 'Alice')
+    alice_h = _login_headers(client, "alice", "alice-pass")
+
+    # Admin adds a server
+    s = client.post(
+        f"{PREFIX}/api/servers",
+        headers=admin_h,
+        json={"name": "shared-node", "host": "10.0.0.10", "username": "root", "password": "pw"},
+    ).json()
+
+    # Alice can see the shared server and create a task on it
+    servers_for_alice = client.get(f"{PREFIX}/api/servers", headers=alice_h).json()
+    assert len(servers_for_alice) == 1
+    assert servers_for_alice[0]["id"] == s["id"]
+
+    t = client.post(
+        f"{PREFIX}/api/tasks",
+        headers=alice_h,
+        json={"name": "alice-exp", "command": "python3 run.py", "auto_start": False},
+    ).json()
+    assert t["created_by_username"] == "Alice"
+
+    # Non-admin cannot access admin user management
+    assert client.get(f"{PREFIX}/api/users", headers=alice_h).status_code == 403
+    assert len(client.get(f"{PREFIX}/api/users", headers=admin_h).json()) == 2
+
+    # Audit logs show both admin and Alice actions
+    logs = client.get(f"{PREFIX}/api/audit-logs", headers=admin_h).json()
+    actions_by_user = {(l["username"], l["action"], l["source"]) for l in logs}
+    assert ("admin", "server.create", "web") in actions_by_user
+    assert ("Alice", "task.create", "web") in actions_by_user
+
+    # WebSocket live connection pushes initial state snapshot
+    token = alice_h["Authorization"].split(" ", 1)[1]
+    with client.websocket_connect(f"{PREFIX}/ws/live?token={token}") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "state"
+        assert msg["summary"]["servers_total"] == 1
+
+
+def test_deadline_aware_scheduling_and_expiration(client: TestClient):
+    import app.database as db
+    from app.occupancy import reconcile_server_occupancy
+    from app.scheduler import select_server_for_task
+
+    h = _login_headers(client)
+    now = time.time()
+
+    s_short = client.post(
+        f"{PREFIX}/api/servers",
+        headers=h,
+        json={
+            "name": "node-30m",
+            "host": "10.0.0.1",
+            "username": "root",
+            "password": "pw",
+            "release_at": now + 30 * 60,
+            "release_buffer_minutes": 10,
+        },
+    ).json()
+
+    s_med = client.post(
+        f"{PREFIX}/api/servers",
+        headers=h,
+        json={
+            "name": "node-3h",
+            "host": "10.0.0.2",
+            "username": "root",
+            "password": "pw",
+            "release_at": now + 180 * 60,
+            "release_buffer_minutes": 10,
+        },
+    ).json()
+
+    s_unlim = client.post(
+        f"{PREFIX}/api/servers",
+        headers=h,
+        json={
+            "name": "node-unlimited",
+            "host": "10.0.0.3",
+            "username": "root",
+            "password": "pw",
+        },
+    ).json()
+
+    s_exp = client.post(
+        f"{PREFIX}/api/servers",
+        headers=h,
+        json={
+            "name": "node-expired",
+            "host": "10.0.0.4",
+            "username": "root",
+            "password": "pw",
+            "release_at": now - 60,
+        },
+    ).json()
+
+    gpu_metrics = {
+        "cpu_percent": 10.0,
+        "mem_percent": 20.0,
+        "gpus": [{"index": 0, "name": "A100", "util_percent": 0, "mem_used_mb": 0, "mem_total_mb": 40960, "mem_free_mb": 40960}],
+    }
+    for srv in (s_short, s_med, s_unlim, s_exp):
+        db.update_server(srv["id"], {"status": "online", "last_metrics": gpu_metrics, "idle_since": now - 600})
+
+    t_60 = client.post(
+        f"{PREFIX}/api/tasks",
+        headers=h,
+        json={"name": "job-60m", "command": "python3 train.py", "estimated_duration_minutes": 60, "auto_start": True},
+    ).json()
+    picked_60 = select_server_for_task(t_60)
+    assert picked_60 is not None
+    assert picked_60[0]["id"] == s_med["id"]
+
+    t_300 = client.post(
+        f"{PREFIX}/api/tasks",
+        headers=h,
+        json={"name": "job-5h", "command": "python3 train.py", "estimated_duration_minutes": 300, "auto_start": True},
+    ).json()
+    picked_300 = select_server_for_task(t_300)
+    assert picked_300 is not None
+    assert picked_300[0]["id"] == s_unlim["id"]
+
+    r_bad = client.post(
+        f"{PREFIX}/api/tasks",
+        headers=h,
+        json={
+            "name": "manual-too-long",
+            "command": "python3 train.py",
+            "assign_mode": "manual",
+            "server_id": s_short["id"],
+            "estimated_duration_minutes": 60,
+        },
+    )
+    assert r_bad.status_code == 400
+
+    fresh_exp = db.get_server(s_exp["id"], include_password=True)
+    with patch("app.occupancy.start_occupier") as mock_start:
+        reconcile_server_occupancy(fresh_exp)
+        mock_start.assert_not_called()
+
+    # 5. Server whose GPU already meets occupancy target (82% >= 30%) stays in 'monitoring' and does NOT occupy
+    db.update_server(
+        s_unlim["id"],
+        {
+            "last_metrics": {
+                "cpu_percent": 15.0,
+                "mem_percent": 20.0,
+                "gpus": [{"index": 0, "name": "A800", "util_percent": 82, "mem_used_mb": 427, "mem_total_mb": 81920, "mem_free_mb": 81493}],
+            }
+        },
+    )
+    fresh_busy_gpu = db.get_server(s_unlim["id"], include_password=True)
+    with patch("app.occupancy.probe_remote_occupier", return_value={"alive": False, "pid": None, "mode": ""}), patch(
+        "app.occupancy.start_occupier"
+    ) as mock_start:
+        reconcile_server_occupancy(fresh_busy_gpu)
+        mock_start.assert_not_called()
+    assert db.get_server(s_unlim["id"])["occupancy_status"] == "monitoring"
+
+    # 6. After SSH disconnect/reconnect (DB occupancy_pid=None), reconcile re-adopts an already-running remote occupier
+    db.update_server(s_unlim["id"], {"occupancy_pid": None, "occupancy_status": "stopped"})
+    fresh_reconnect = db.get_server(s_unlim["id"], include_password=True)
+    with patch("app.occupancy.probe_remote_occupier", return_value={"alive": True, "pid": 9988, "mode": "occupying"}), patch(
+        "app.occupancy.start_occupier"
+    ) as mock_start:
+        reconcile_server_occupancy(fresh_reconnect)
+        mock_start.assert_not_called()
+    readopted = db.get_server(s_unlim["id"])
+    assert readopted["occupancy_pid"] == 9988
+    assert readopted["occupancy_status"] == "running"
+
+
+def test_personal_mcp_key_and_audit_attribution(client: TestClient):
+    admin_h = _login_headers(client)
+    r_create = client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "bob", "password": "bob-password", "display_name": "Bob", "role": "member"},
+    )
+    assert r_create.status_code == 200
+    bob_h = _login_headers(client, "bob", "bob-password")
+
+    r_key = client.post(f"{PREFIX}/api/mcp-keys", headers=bob_h, json={"name": "bob-cursor"})
+    assert r_key.status_code == 200
+    raw_mcp_key = r_key.json()["key"]
+    key_id = r_key.json()["id"]
+    assert raw_mcp_key.startswith("cp_mcp_")
+
+    mcp_h = {"Authorization": f"Bearer {raw_mcp_key}"}
+
+    r_init = client.post(
+        f"{PREFIX}/mcp",
+        headers=mcp_h,
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+    )
+    assert r_init.status_code == 200
+    assert r_init.json()["result"]["serverInfo"]["name"] == "clusterpilot-mcp"
+
+    r_call = client.post(
+        f"{PREFIX}/mcp",
+        headers=mcp_h,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "create_task",
+                "arguments": {
+                    "name": "bob-mcp-task",
+                    "command": "python3 train.py",
+                    "estimated_duration_minutes": 45,
+                    "auto_start": False,
+                },
+            },
+        },
+    )
+    assert r_call.status_code == 200
+    payload = json.loads(r_call.json()["result"]["content"][0]["text"])
+    assert payload["task"]["created_by_username"] == "bob"
+
+    logs = client.get(f"{PREFIX}/api/audit-logs?username=bob&source=mcp", headers=bob_h).json()
+    assert len(logs) >= 1
+    assert logs[0]["action"] == "task.create"
+    assert logs[0]["mcp_key_name"] == "bob-cursor"
+
+    assert client.delete(f"{PREFIX}/api/mcp-keys/{key_id}", headers=bob_h).status_code == 200
+    r_revoked = client.post(
+        f"{PREFIX}/mcp",
+        headers=mcp_h,
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+    )
+    assert r_revoked.status_code == 401
+
+
+def test_mcp_stdio_roundtrip(tmp_path: Path):
+    env = dict(os.environ)
+    env["CLUSTERPILOT_DATA_DIR"] = str(tmp_path / "stdio_data")
+    req = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}) + "\n"
+    proc = subprocess.run(
+        [sys.executable, "-m", "app.mcp_stdio"],
+        input=req,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 0
+    resp = json.loads(proc.stdout.strip().splitlines()[0])
+    assert resp["id"] == 10
+    tool_names = {t["name"] for t in resp["result"]["tools"]}
+    assert "list_audit_logs" in tool_names
+
+
+def test_occupy_worker_clean_shutdown():
+    script = Path(__file__).resolve().parent.parent / "app" / "scripts" / "occupy_worker.py"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(script),
+            "--gpu-enabled", "0",
+            "--cpu-enabled", "1",
+            "--cpu-cores", "1",
+            "--cpu-util", "15",
+            "--memory-mb", "8",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    time.sleep(0.8)
+    assert proc.poll() is None
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=5)
+    assert proc.returncode == 0
+    assert "Exited cleanly" in out
+
+
+def test_smart_scheduler_bin_packing_best_fit_and_backfill(client: TestClient):
+    from app import database as db
+    from app import scheduler
+    now = time.time()
+
+    # 1. Server A: 1x 24GB GPU (even with legacy max_concurrent_tasks=1)
+    srv_1g = db.create_server({
+        "name": "node-1gpu-24g",
+        "host": "10.0.0.1",
+        "port": 22,
+        "username": "root",
+        "password": "pw",
+        "max_concurrent_tasks": 1,
+    })
+    db.update_server(srv_1g["id"], {
+        "status": "online",
+        "last_metrics": {
+            "cpu_cores": 16,
+            "cpu_percent": 10.0,
+            "mem_percent": 20.0,
+            "gpus": [{"index": 0, "name": "RTX 4090", "util_percent": 0, "mem_free_mb": 24000, "mem_total_mb": 24576}],
+        },
+    })
+
+    # 2. Server B: 4x 80GB GPUs (even with legacy max_concurrent_tasks=1, system ignores artificial cap)
+    srv_4g = db.create_server({
+        "name": "node-4gpu-80g",
+        "host": "10.0.0.2",
+        "port": 22,
+        "username": "root",
+        "password": "pw",
+        "max_concurrent_tasks": 1,
+    })
+    db.update_server(srv_4g["id"], {
+        "status": "online",
+        "last_metrics": {
+            "cpu_cores": 64,
+            "cpu_percent": 10.0,
+            "mem_percent": 20.0,
+            "gpus": [
+                {"index": i, "name": "A800-80GB", "util_percent": 0, "mem_free_mb": 80000, "mem_total_mb": 81920}
+                for i in range(4)
+            ],
+        },
+    })
+
+    # Test A: GPU Bin-Packing + Best-Fit VRAM -> 1-GPU 10GB job must pick 1x24GB node, NOT crack open 4x80GB node
+    t_small = db.create_task({
+        "name": "small-1g-10g",
+        "command": "python3 train.py",
+        "assign_mode": "auto",
+        "gpu_count": 1,
+        "min_gpu_mem_mb": 10000,
+        "estimated_duration_minutes": 30,
+        "auto_start": False,
+    })
+    picked = scheduler.select_server_for_task(t_small, now=now)
+    assert picked is not None
+    assert picked[0]["id"] == srv_1g["id"]
+    assert picked[1] == [0]
+
+    # Test B: No artificial max_concurrent_tasks cap -> occupy GPU 0,1 on 4-GPU node (2 active tasks already > legacy cap=1)
+    running_2g = db.create_task({
+        "name": "running-2g",
+        "command": "python3 big.py",
+        "assign_mode": "manual",
+        "server_id": srv_4g["id"],
+        "gpu_count": 2,
+        "estimated_duration_minutes": 60,
+        "auto_start": False,
+    })
+    db.update_task(running_2g["id"], {
+        "status": "running",
+        "assigned_server_id": srv_4g["id"],
+        "allocated_gpus": "0,1",
+        "started_at": now,
+    })
+    # Also occupy srv_1g so only srv_4g has free GPUs (2 and 3)
+    running_1g = db.create_task({
+        "name": "running-1g-on-small",
+        "command": "python3 s.py",
+        "assign_mode": "manual",
+        "server_id": srv_1g["id"],
+        "gpu_count": 1,
+        "estimated_duration_minutes": 90,
+        "auto_start": False,
+    })
+    db.update_task(running_1g["id"], {
+        "status": "running",
+        "assigned_server_id": srv_1g["id"],
+        "allocated_gpus": "0",
+        "started_at": now,
+    })
+
+    # A 1-GPU task can still land on srv_4g GPU 2 even though legacy max_concurrent_tasks=1
+    picked_on_4g = scheduler.select_server_for_task(t_small, now=now)
+    assert picked_on_4g is not None
+    assert picked_on_4g[0]["id"] == srv_4g["id"]
+    assert picked_on_4g[1] == [2]
+
+    # Test C: EASY Backfilling
+    # Head task needs 4 GPUs (priority 9) -> blocked until running_2g finishes at now+60m
+    head_4g = db.create_task({
+        "name": "head-4gpu-job",
+        "command": "python3 llm.py",
+        "assign_mode": "auto",
+        "gpu_count": 4,
+        "priority": 9,
+        "estimated_duration_minutes": 120,
+        "auto_start": True,
+    })
+    # Short job (20m <= 60m shadow start) SHOULD backfill onto srv_4g
+    short_backfill = db.create_task({
+        "name": "short-backfill-20m",
+        "command": "python3 quick.py",
+        "assign_mode": "auto",
+        "gpu_count": 1,
+        "priority": 5,
+        "estimated_duration_minutes": 20,
+        "auto_start": True,
+    })
+    # Long job (120m > 60m shadow start) MUST NOT steal reserved GPUs from head_4g
+    long_blocked = db.create_task({
+        "name": "long-120m-job",
+        "command": "python3 slow.py",
+        "assign_mode": "auto",
+        "gpu_count": 1,
+        "priority": 6,
+        "estimated_duration_minutes": 120,
+        "auto_start": True,
+    })
+
+    launched_names = []
+
+    def _fake_launch(task, server, gpu_ids):
+        launched_names.append(task["name"])
+        db.update_task(task["id"], {
+            "status": "running",
+            "assigned_server_id": server["id"],
+            "allocated_gpus": ",".join(str(i) for i in gpu_ids),
+            "started_at": now,
+        })
+        return True, "ok"
+
+    orig_launch = scheduler.launch_task
+    scheduler.launch_task = _fake_launch
+    try:
+        cnt = scheduler.dispatch_queued_tasks()
+    finally:
+        scheduler.launch_task = orig_launch
+
+    assert cnt == 1
+    assert launched_names == ["short-backfill-20m"]
+    assert db.get_task(head_4g["id"])["status"] == "queued"
+    assert db.get_task(long_blocked["id"])["status"] == "queued"
+    assert db.get_task(short_backfill["id"])["status"] == "running"
+
+
+def test_diagnostics_command_inference_and_admin_self_guard(client: TestClient):
+    from app import database as db
+    from app import scheduler
+
+    h = _login_headers(client, "admin", "admin123")
+    me = client.get(f"{PREFIX}/api/auth/me", headers=h).json()
+
+    # 1. Admin cannot disable or demote self
+    assert client.put(f"{PREFIX}/api/users/{me['id']}", headers=h, json={"is_active": False}).status_code == 400
+    assert client.put(f"{PREFIX}/api/users/{me['id']}", headers=h, json={"role": "member"}).status_code == 400
+
+    # 2. Command heuristic auto-detects multi-GPU flags
+    assert scheduler.infer_command_gpu_count("torchrun --nproc_per_node=4 train.py") == 4
+    assert scheduler.infer_command_gpu_count("deepspeed --num_gpus 2 run.py") == 2
+    assert scheduler.infer_command_gpu_count("CUDA_VISIBLE_DEVICES=0,1,2 python3 train.py") == 3
+
+    # 3. Unsatisfiable task gets explicit diagnostic message in error_message & warnings
+    srv = db.create_server({
+        "name": "single-80g",
+        "host": "10.0.0.9",
+        "port": 22,
+        "username": "root",
+        "password": "pw",
+        "release_at": time.time() + 3600,  # 60 min
+        "release_buffer_minutes": 10,
+    })
+    db.update_server(srv["id"], {
+        "status": "online",
+        "last_metrics": {
+            "cpu_cores": 32,
+            "cpu_percent": 5.0,
+            "mem_percent": 10.0,
+            "disk_percent": 95.0,
+            "gpus": [{"index": 0, "name": "A800-80GB", "util_percent": 0, "mem_free_mb": 80000, "mem_total_mb": 81920}],
+        },
+    })
+
+    r = client.post(
+        f"{PREFIX}/api/tasks",
+        headers=h,
+        json={
+            "name": "impossible-4gpu",
+            "command": "torchrun --nproc_per_node=4 train.py",
+            "min_gpu_mem_mb": 90000,
+            "estimated_duration_minutes": 120,
+            "auto_start": True,
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["gpu_count"] == 4
+    assert "不可满足" in body["error_message"]
+    assert any("4" in w for w in body.get("warnings", []))
+
+    # 4. Summary reports disk_warning_servers when disk >= 90%
+    summary = client.get(f"{PREFIX}/api/summary", headers=h).json()
+    assert len(summary["disk_warning_servers"]) == 1
+    assert summary["disk_warning_servers"][0]["name"] == "single-80g"
+
+    # 5. start_occupier works cleanly when env_status == 'ready' (no UnboundLocalError on resolved_py)
+    from app import occupancy
+    db.update_server(srv["id"], {"env_status": "ready"})
+    fresh_srv = db.get_server(srv["id"], include_password=True)
+    with patch.object(occupancy, "deploy_occupier", return_value=(True, "ok")), \
+         patch.object(occupancy, "stop_occupier", return_value=(True, "ok")), \
+         patch.object(occupancy, "push_occupier_config", return_value=(True, "ok")), \
+         patch.object(occupancy, "_remote_occupier_dir", return_value="/tmp/_occ"), \
+         patch.object(occupancy.ssh_manager, "exec_command", return_value=(0, "12345\n", "")):
+        ok, msg = occupancy.start_occupier(fresh_srv)
+        assert ok, msg
+        assert "12345" in msg
+
+    # 6. R2-04: invalid / out-of-range gpu_indices gets explicit queue_reason diagnostic
+    r_bad_idx = client.post(
+        f"{PREFIX}/api/tasks",
+        headers=h,
+        json={
+            "name": "bad-gpu-idx",
+            "command": "python3 train.py",
+            "gpu_count": 1,
+            "gpu_indices": "1",
+            "auto_start": True,
+        },
+    )
+    assert r_bad_idx.status_code == 200
+    b_idx = r_bad_idx.json()
+    assert "不可满足" in b_idx["error_message"]
+    assert "[1]" in b_idx["error_message"]
+
+    # 7. R2-05b: MCP create_task validates server_id existence & manual mode requirement cleanly
+    from app.mcp_server import _execute_tool
+    res_missing = _execute_tool("create_task", {"name": "t", "command": "echo 1", "assign_mode": "manual", "server_id": 999})
+    assert res_missing["ok"] is False
+    assert "999" in res_missing["error"]
+    res_empty = _execute_tool("create_task", {"name": "t", "command": "echo 1", "assign_mode": "manual"})
+    assert res_empty["ok"] is False
+    assert "server_id" in res_empty["error"]

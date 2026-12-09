@@ -1,0 +1,29 @@
+services:
+  clusterpilot:
+    build: .
+    image: clusterpilot:latest
+    container_name: clusterpilot
+    restart: unless-stopped
+    ports:
+      - "${CLUSTERPILOT_PORT:-2173}:${CLUSTERPILOT_PORT:-2173}"
+    environment:
+      - CLUSTERPILOT_HOST=0.0.0.0
+      - CLUSTERPILOT_PORT=${CLUSTERPILOT_PORT:-2173}
+      # 反向代理路径前缀（如 /clusterpliot）；若直接根路径访问可设为空字符串 ""
+      - CLUSTERPILOT_BASE_PATH=${CLUSTERPILOT_BASE_PATH:-/clusterpliot}
+      - CLUSTERPILOT_DATA_DIR=/app/data
+      - CLUSTERPILOT_MONITOR_INTERVAL=${CLUSTERPILOT_MONITOR_INTERVAL:-5}
+      - CLUSTERPILOT_SCHEDULER_INTERVAL=${CLUSTERPILOT_SCHEDULER_INTERVAL:-5}
+      # 首次启动自动创建的默认管理员账号（已初始化后修改无效）
+      - CLUSTERPILOT_ADMIN_USER=${CLUSTERPILOT_ADMIN_USER:-admin}
+      - CLUSTERPILOT_ADMIN_PASSWORD=${CLUSTERPILOT_ADMIN_PASSWORD:-admin123}
+      # 可选：自定义 Fernet 加密密钥（留空则自动生成并持久化到 /app/data/.secret.key）
+      # - CLUSTERPILOT_SECRET_KEY=
+      # 可选：全局兜底 MCP Bearer Token（推荐在 Web 控制台为每位成员创建个人 MCP Key）
+      # - CLUSTERPILOT_MCP_API_KEY=
+      # 确保访问本地与局域网客机时不误走宿主机代理
+      - NO_PROXY=127.0.0.1,localhost,::1
+    volumes:
+      - ./data:/app/data
+    # 如需容器直连宿主机局域网/VPN 网段（Linux 宿主机可选）：
+    # network_mode: host

@@ -1,0 +1,881 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from app import __version__
+from app import database as db
+from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
+from app.config import BASE_PATH
+from app.models import OccupancyConfig
+from app.occupancy import apply_occupancy_config_smoothly, deploy_occupier, get_occupier_logs, start_occupier, stop_occupier
+from app.scheduler import (
+    cleanup_task_files,
+    control_task as sched_control_task,
+    diagnose_unschedulable_task,
+    dispatch_queued_tasks,
+    get_task_logs as sched_get_task_logs,
+    normalize_task_resources_from_command,
+    poll_server,
+)
+from app.ssh_manager import ssh_manager
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+TOOLS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "get_cluster_summary",
+        "description": "获取集群总览：在线/离线客机数、总 GPU 与空闲 GPU 数、运行/排队/暂停任务数以及空闲占用程序运行状态。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_servers",
+        "description": "列出所有受管的客机服务器及其最新系统状态（CPU、内存、磁盘、GPU 显存与利用率、到期释放剩余时间、空闲占用状态）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_server_status",
+        "description": "查询指定服务器的详细系统状态与最近历史监控指标，可选触发实时 SSH 刷新。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "服务器 ID"},
+                "refresh": {"type": "boolean", "description": "是否立即通过 SSH 刷新状态", "default": False},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
+        "name": "add_server",
+        "description": "添加一台通过 SSH 密码管理的客机服务器，可设置到期释放时间（release_at Unix 时间戳）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "服务器名称（唯一）"},
+                "host": {"type": "string", "description": "IP 或主机名"},
+                "port": {"type": "integer", "default": 22},
+                "username": {"type": "string", "description": "SSH 用户名"},
+                "password": {"type": "string", "description": "SSH 密码"},
+                "work_dir": {"type": "string", "default": "~/clusterpilot_tasks"},
+                "max_concurrent_tasks": {"type": "integer", "default": 2},
+                "release_at": {"type": "number", "description": "可选，服务器到期释放时间戳 (Unix 秒)"},
+                "release_buffer_minutes": {"type": "integer", "default": 10, "description": "到期前安全缓冲时间(分钟)"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "notes": {"type": "string", "default": ""},
+            },
+            "required": ["name", "host", "username", "password"],
+        },
+    },
+    {
+        "name": "remove_server",
+        "description": "删除一台受管服务器（会断开其 SSH 连接）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "服务器 ID"},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
+        "name": "list_tasks",
+        "description": "列出训练任务，可按状态或服务器 ID 过滤。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "description": "可选状态过滤: pending/queued/uploading/running/paused/completed/failed/stopped",
+                },
+                "server_id": {"type": "integer", "description": "可选服务器 ID 过滤"},
+            },
+        },
+    },
+    {
+        "name": "get_task_detail",
+        "description": "获取训练任务的完整配置、实时资源消耗（CPU%、内存 MB、GPU 显存 MB）和最近日志。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "任务 ID"},
+                "include_logs": {"type": "boolean", "default": True},
+                "log_lines": {"type": "integer", "default": 50},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "create_task",
+        "description": "创建训练任务，支持自动分配（自动结合 GPU 紧凑装箱、Best-Fit 显存、客机租期与 EASY Backfilling 调度）或手动指定服务器。请尽量根据模型规模与训练脚本传入准确的 gpu_count、min_gpu_mem_mb 和 estimated_duration_minutes；若命令含 --nproc_per_node/--num_gpus 等多卡参数会自动校验并提示。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "任务名称"},
+                "command": {"type": "string", "description": "启动命令，例如 python3 train.py --epochs 10"},
+                "assign_mode": {"type": "string", "enum": ["auto", "manual"], "default": "auto"},
+                "server_id": {"type": "integer", "description": "manual 模式必填的目标服务器 ID"},
+                "gpu_count": {"type": "integer", "default": 1},
+                "min_gpu_mem_mb": {"type": "integer", "default": 0},
+                "gpu_indices": {"type": "string", "default": "", "description": "可选指定 GPU 编号，如 0,1"},
+                "cpu_cores": {"type": "integer", "default": 1},
+                "estimated_duration_minutes": {"type": "integer", "default": 60, "description": "预计耗时(分钟)，调度器会确保在客机释放前跑完"},
+                "priority": {"type": "integer", "default": 5},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}},
+                "notes": {"type": "string", "default": ""},
+                "auto_start": {"type": "boolean", "default": True},
+            },
+            "required": ["name", "command"],
+        },
+    },
+    {
+        "name": "update_task",
+        "description": "编辑训练任务参数（名称、命令、分配方式、资源需求、预计耗时、环境变量、优先级等）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer"},
+                "name": {"type": "string"},
+                "command": {"type": "string"},
+                "assign_mode": {"type": "string", "enum": ["auto", "manual"]},
+                "server_id": {"type": "integer"},
+                "gpu_count": {"type": "integer"},
+                "min_gpu_mem_mb": {"type": "integer"},
+                "gpu_indices": {"type": "string"},
+                "cpu_cores": {"type": "integer"},
+                "estimated_duration_minutes": {"type": "integer"},
+                "priority": {"type": "integer"},
+                "env_vars": {"type": "object", "additionalProperties": {"type": "string"}},
+                "notes": {"type": "string"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "control_task",
+        "description": "控制训练任务生命周期：start（启动）、pause（暂停）、resume（恢复）、stop（停止）、restart（重启）或 delete（删除）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer"},
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "pause", "resume", "stop", "restart", "delete"],
+                },
+            },
+            "required": ["task_id", "action"],
+        },
+    },
+    {
+        "name": "get_task_logs",
+        "description": "读取训练任务在客机上的最新标准输出/错误日志。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer"},
+                "lines": {"type": "integer", "default": 120},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "configure_occupancy",
+        "description": "调整指定服务器的空闲资源占用程序参数（GPU 显存比例、GPU 算力目标、CPU 核心数与占比、内存 MB、空闲等待阈值等）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer"},
+                "enabled": {"type": "boolean"},
+                "idle_threshold_seconds": {"type": "integer"},
+                "gpu_enabled": {"type": "boolean"},
+                "gpu_memory_ratio": {"type": "number", "description": "0.05 ~ 0.95"},
+                "gpu_util_target": {"type": "integer", "description": "5 ~ 95 (%)"},
+                "gpu_indices": {"type": "string", "description": "auto 或 0,1"},
+                "cpu_enabled": {"type": "boolean"},
+                "cpu_cores": {"type": "integer"},
+                "cpu_util_target": {"type": "integer", "description": "5 ~ 95 (%)"},
+                "memory_mb": {"type": "integer"},
+                "python_path": {"type": "string"},
+                "apply_now": {"type": "boolean", "default": False, "description": "如果占用程序正在运行，是否立即重启应用新参数"},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
+        "name": "control_occupancy",
+        "description": "手动控制服务器上的空闲资源占用程序：deploy（部署）、start（启动）、stop（停止）、restart（重启）或 logs（查看日志）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer"},
+                "action": {"type": "string", "enum": ["deploy", "start", "stop", "restart", "logs"]},
+            },
+            "required": ["server_id", "action"],
+        },
+    },
+    {
+        "name": "list_task_files",
+        "description": "列出指定训练任务输出目录（或客机指定目录）中的文件列表与大小，用于查看训练产出文件（无需再创建读取任务）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "任务 ID（自动定位该任务的客机与输出目录）"},
+                "server_id": {"type": "integer", "description": "可选，直接指定客机 ID（未传 task_id 时必填）"},
+                "path": {"type": "string", "description": "可选，相对任务目录或绝对路径，默认列出任务输出目录"},
+            },
+        },
+    },
+    {
+        "name": "read_remote_file",
+        "description": "直接读取客机或训练任务输出目录中的结果文件（如 jsonl / json / csv / log），支持 text / base64 / gzip_base64 压缩回传及 sha256 校验，无需创建新的 Collect/Read 任务。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "任务 ID（自动定位该任务的客机与输出目录）"},
+                "server_id": {"type": "integer", "description": "可选，直接指定客机 ID（未传 task_id 时必填）"},
+                "path": {"type": "string", "description": "文件路径（相对于任务输出目录，或绝对路径）"},
+                "offset_lines": {"type": "integer", "default": 1, "description": "起始行号（1-based，仅 text 模式）"},
+                "max_lines": {"type": "integer", "default": 200, "description": "最多读取行数（最大 2000，仅 text 模式）"},
+                "encoding": {"type": "string", "enum": ["text", "base64", "gzip_base64"], "default": "text", "description": "读取格式：text(按行)、base64(原始字节≤512KB)、gzip_base64(gzip压缩后base64，适合大 json/jsonl 文件≤4MB)"},
+                "include_sha256": {"type": "boolean", "default": True, "description": "是否同时返回原文件 sha256 与字节大小"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "run_remote_command",
+        "description": "在指定客机上执行轻量短命令（如环境检查、文件校验、结果汇总等，上限 60 秒）。不进入训练任务列表，结果直接返回并记入审计日志；长时间训练任务请使用 create_task。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "目标客机 ID"},
+                "command": {"type": "string", "description": "要执行的轻量 Shell 命令"},
+                "cwd": {"type": "string", "description": "可选工作目录（默认客机用户主目录）"},
+                "timeout": {"type": "integer", "default": 20, "description": "超时秒数（1~60，默认 20）"},
+            },
+            "required": ["server_id", "command"],
+        },
+    },
+    {
+        "name": "list_audit_logs",
+        "description": "查询系统操作审计日志，可按操作人用户名、来源（web/mcp）或动作过滤。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "username": {"type": "string"},
+                "source": {"type": "string", "enum": ["web", "mcp", "system"]},
+                "action": {"type": "string"},
+                "limit": {"type": "integer", "default": 50},
+            },
+        },
+    },
+]
+
+
+def _cluster_summary_data() -> Dict[str, Any]:
+    servers = db.list_servers()
+    tasks = db.list_tasks()
+    online = [s for s in servers if s["status"] == "online"]
+    expired = [s for s in servers if s.get("is_expired")]
+    total_gpus = sum(len((s.get("last_metrics") or {}).get("gpus") or []) for s in online)
+    allocated_gpus = sum(len(db.get_allocated_gpus_on_server(int(s["id"]))) for s in online)
+    occ_running = sum(1 for s in servers if s.get("occupancy_status") == "running")
+
+    status_counts: Dict[str, int] = {}
+    for t in tasks:
+        st = t["status"]
+        status_counts[st] = status_counts.get(st, 0) + 1
+
+    disk_warning_servers = [
+        {"id": s["id"], "name": s["name"], "disk_percent": float((s.get("last_metrics") or {}).get("disk_percent", 0))}
+        for s in online
+        if float((s.get("last_metrics") or {}).get("disk_percent", 0)) >= 90.0
+    ]
+
+    return {
+        "servers_total": len(servers),
+        "servers_online": len(online),
+        "servers_offline": len(servers) - len(online),
+        "servers_expired": len(expired),
+        "gpus_total": total_gpus,
+        "gpus_allocated": allocated_gpus,
+        "gpus_free": max(0, total_gpus - allocated_gpus),
+        "occupancy_running_servers": occ_running,
+        "tasks_total": len(tasks),
+        "tasks_by_status": status_counts,
+        "disk_warning_servers": disk_warning_servers,
+    }
+
+
+def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    act = actor or {"user_id": None, "username": "mcp", "source": "mcp", "mcp_key_name": ""}
+
+    if name == "get_cluster_summary":
+        return _cluster_summary_data()
+
+    if name == "list_servers":
+        return {"servers": db.list_servers()}
+
+    if name == "get_server_status":
+        sid = int(args["server_id"])
+        server = db.get_server(sid, include_password=True)
+        if not server:
+            raise ValueError(f"服务器 {sid} 不存在")
+        if args.get("refresh"):
+            poll_server(server)
+        fresh = db.get_server(sid)
+        return {
+            "server": fresh,
+            "history": db.get_metric_history(sid, limit=30),
+        }
+
+    if name == "add_server":
+        created = db.create_server(args)
+        audit_actor(
+            act,
+            "server.create",
+            target_type="server",
+            target_id=created["id"],
+            target_name=created["name"],
+            detail=f"host={created['host']}:{created['port']}",
+        )
+        return {"ok": True, "server": created}
+
+    if name == "remove_server":
+        sid = int(args["server_id"])
+        existing = db.get_server(sid)
+        ssh_manager.close_server(sid)
+        deleted = db.delete_server(sid)
+        if deleted:
+            audit_actor(
+                act,
+                "server.delete",
+                target_type="server",
+                target_id=sid,
+                target_name=existing["name"] if existing else str(sid),
+            )
+        return {"ok": deleted, "server_id": sid}
+
+    if name == "list_tasks":
+        tasks = db.list_tasks(
+            status=args.get("status"),
+            server_id=args.get("server_id"),
+        )
+        return {"tasks": tasks}
+
+    if name == "get_task_detail":
+        tid = int(args["task_id"])
+        task = db.get_task(tid)
+        if not task:
+            raise ValueError(f"任务 {tid} 不存在")
+        result: Dict[str, Any] = {"task": task}
+        if args.get("include_logs", True):
+            _, logs = sched_get_task_logs(tid, lines=int(args.get("log_lines", 50)))
+            result["logs"] = logs
+        return result
+
+    if name == "create_task":
+        payload = dict(args)
+        assign_mode = str(payload.get("assign_mode") or "auto")
+        raw_sid = payload.get("server_id")
+        if assign_mode == "manual":
+            if raw_sid is None or str(raw_sid).strip() == "":
+                return {"ok": False, "error": "manual 模式必须指定目标 server_id"}
+        if raw_sid is not None and str(raw_sid).strip() != "":
+            try:
+                sid_int = int(raw_sid)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"无效的 server_id: {raw_sid}"}
+            if not db.get_server(sid_int):
+                return {"ok": False, "error": f"指定的服务器 ID {sid_int} 不存在"}
+            payload["server_id"] = sid_int
+
+        warnings = normalize_task_resources_from_command(
+            payload,
+            explicit_gpu_count=("gpu_count" in args),
+        )
+        payload["created_by_user_id"] = act.get("user_id")
+        payload["created_by_username"] = act.get("username", "")
+        task = db.create_task(payload)
+        queue_reason = ""
+        if task["status"] == "queued":
+            dispatch_queued_tasks()
+            task = db.get_task(int(task["id"])) or task
+            if task["status"] == "queued":
+                diag = diagnose_unschedulable_task(task)
+                if diag:
+                    queue_reason = diag
+                    task = db.update_task(int(task["id"]), {"error_message": diag}) or task
+                    warnings.append(diag)
+        audit_actor(
+            act,
+            "task.create",
+            target_type="task",
+            target_id=task["id"],
+            target_name=task["name"],
+            detail=f"mode={task['assign_mode']} gpu={task['gpu_count']} est={task['estimated_duration_minutes']}m",
+        )
+        res: Dict[str, Any] = {"ok": True, "task": task}
+        if queue_reason:
+            res["queue_reason"] = queue_reason
+        if warnings:
+            res["warnings"] = warnings
+        return res
+
+    if name == "update_task":
+        tid = int(args["task_id"])
+        updates = {k: v for k, v in args.items() if k != "task_id"}
+        updated = db.update_task(tid, updates)
+        if not updated:
+            raise ValueError(f"任务 {tid} 不存在")
+        if updated.get("status") == "queued":
+            dispatch_queued_tasks()
+            updated = db.get_task(tid) or updated
+        audit_actor(
+            act,
+            "task.update",
+            target_type="task",
+            target_id=tid,
+            target_name=updated["name"],
+            detail=f"fields={','.join(updates.keys())}",
+        )
+        return {"ok": True, "task": updated}
+
+    if name == "control_task":
+        tid = int(args["task_id"])
+        action = str(args["action"])
+        task = db.get_task(tid)
+        if not task:
+            raise ValueError(f"任务 {tid} 不存在")
+        if action == "delete":
+            if task["status"] in ("running", "paused"):
+                sched_control_task(tid, "stop")
+            cleanup_task_files(task, clean_remote=True)
+            db.delete_task(tid)
+            audit_actor(act, "task.delete", target_type="task", target_id=tid, target_name=task["name"])
+            return {"ok": True, "message": f"任务 {tid} 已删除"}
+        ok, msg = sched_control_task(tid, action)
+        audit_actor(
+            act,
+            f"task.{action}",
+            target_type="task",
+            target_id=tid,
+            target_name=task["name"],
+            detail=msg,
+        )
+        return {"ok": ok, "message": msg, "task": db.get_task(tid)}
+
+    if name == "get_task_logs":
+        tid = int(args["task_id"])
+        ok, logs = sched_get_task_logs(tid, lines=int(args.get("lines", 120)))
+        return {"ok": ok, "logs": logs}
+
+    if name == "configure_occupancy":
+        sid = int(args["server_id"])
+        server = db.get_server(sid, include_password=True)
+        if not server:
+            raise ValueError(f"服务器 {sid} 不存在")
+        merged = dict(server.get("occupancy_config") or {})
+        for k in OccupancyConfig.model_fields:
+            if k in args and args[k] is not None:
+                merged[k] = args[k]
+        validated = OccupancyConfig(**merged).model_dump()
+        db.update_server(sid, {"occupancy_config": validated})
+        msg = "空闲占用参数已更新"
+        fresh_with_pw = db.get_server(sid, include_password=True)
+        if fresh_with_pw and (args.get("apply_now", True)):
+            _, msg = apply_occupancy_config_smoothly(fresh_with_pw)
+        audit_actor(
+            act,
+            "occupancy.configure",
+            target_type="server",
+            target_id=sid,
+            target_name=server["name"],
+            detail=f"enabled={validated['enabled']} gpu_mem={validated['gpu_memory_ratio']} gpu_util={validated['gpu_util_target']}%",
+        )
+        return {"ok": True, "message": msg, "occupancy_config": validated}
+
+    if name == "control_occupancy":
+        sid = int(args["server_id"])
+        action = str(args["action"])
+        server = db.get_server(sid, include_password=True)
+        if not server:
+            raise ValueError(f"服务器 {sid} 不存在")
+        if action == "logs":
+            return {"ok": True, "logs": get_occupier_logs(server)}
+        if action == "deploy":
+            ok, msg = deploy_occupier(server, force=True)
+        elif action == "start":
+            ok, msg = start_occupier(server)
+        elif action == "stop":
+            ok, msg = stop_occupier(server)
+        elif action == "restart":
+            stop_occupier(server)
+            ok, msg = start_occupier(server)
+        else:
+            raise ValueError(f"不支持的占用程序操作: {action}")
+        audit_actor(
+            act,
+            f"occupancy.{action}",
+            target_type="server",
+            target_id=sid,
+            target_name=server["name"],
+            detail=msg,
+        )
+        return {"ok": ok, "message": msg}
+
+    if name == "list_task_files":
+        import posixpath
+        import shlex
+        task_id = args.get("task_id")
+        server_id = args.get("server_id")
+        base_dir = ""
+        if task_id is not None:
+            task = db.get_task(int(task_id))
+            if not task:
+                return {"ok": False, "error": f"任务 {task_id} 不存在"}
+            server_id = task.get("assigned_server_id") or task.get("server_id")
+            base_dir = task.get("remote_dir") or ""
+        if not server_id:
+            return {"ok": False, "error": "请提供有效的 task_id 或 server_id"}
+        server = db.get_server(int(server_id), include_password=True)
+        if not server:
+            return {"ok": False, "error": f"服务器 {server_id} 不存在"}
+        req_path = str(args.get("path") or "").strip()
+        if req_path:
+            target_dir = req_path if req_path.startswith("/") or req_path.startswith("~") else (posixpath.join(base_dir, req_path) if base_dir else req_path)
+        else:
+            target_dir = base_dir or server.get("work_dir", "~/clusterpilot_tasks")
+        resolved = ssh_manager.resolve_remote_path(server, target_dir)
+        code, out, err = ssh_manager.exec_command(server, f"ls -la --color=never {shlex.quote(resolved)} | head -n 200", timeout=15)
+        if code != 0:
+            return {"ok": False, "error": err.strip() or f"无法列出目录 {resolved}"}
+        return {"ok": True, "server_id": int(server_id), "path": resolved, "listing": out}
+
+    if name == "read_remote_file":
+        import posixpath
+        import shlex
+        task_id = args.get("task_id")
+        server_id = args.get("server_id")
+        base_dir = ""
+        if task_id is not None:
+            task = db.get_task(int(task_id))
+            if not task:
+                return {"ok": False, "error": f"任务 {task_id} 不存在"}
+            server_id = task.get("assigned_server_id") or task.get("server_id")
+            base_dir = task.get("remote_dir") or ""
+        if not server_id:
+            return {"ok": False, "error": "请提供有效的 task_id 或 server_id"}
+        server = db.get_server(int(server_id), include_password=True)
+        if not server:
+            return {"ok": False, "error": f"服务器 {server_id} 不存在"}
+        req_path = str(args.get("path") or "").strip()
+        if not req_path:
+            return {"ok": False, "error": "path 不能为空"}
+        target_file = req_path if req_path.startswith("/") or req_path.startswith("~") else (posixpath.join(base_dir, req_path) if base_dir else req_path)
+        resolved = ssh_manager.resolve_remote_path(server, target_file)
+        enc = str(args.get("encoding") or "text").lower()
+        include_sha = bool(args.get("include_sha256", True))
+        qres = shlex.quote(resolved)
+        meta_cmd = (
+            f"if [ -f {qres} ]; then "
+            f"SZ=$(wc -c < {qres} 2>/dev/null | tr -d ' '); "
+            f"SHA=$( (sha256sum {qres} 2>/dev/null || shasum -a 256 {qres} 2>/dev/null) | awk '{{print $1}}'); "
+            f"echo \"__META__ ${{SZ:-0}} ${{SHA:-}}\"; "
+            f"else echo '__NOT_FOUND__'; exit 1; fi"
+        )
+        if enc == "gzip_base64":
+            body_cmd = f"head -c 4194304 {qres} | gzip -c | base64 | tr -d '\\n'"
+        elif enc == "base64":
+            body_cmd = f"head -c 524288 {qres} | base64 | tr -d '\\n'"
+        else:
+            start_ln = max(1, int(args.get("offset_lines") or 1))
+            max_ln = max(1, min(2000, int(args.get("max_lines") or 200)))
+            end_ln = start_ln + max_ln - 1
+            body_cmd = f"sed -n '{start_ln},{end_ln}p' {qres}"
+
+        if include_sha:
+            cmd = f"{meta_cmd} && {body_cmd}"
+        else:
+            cmd = f"if [ -f {qres} ]; then {body_cmd}; else echo '__NOT_FOUND__'; exit 1; fi"
+
+        code, out, err = ssh_manager.exec_command(server, cmd, timeout=30)
+        if code != 0 or out.strip() == "__NOT_FOUND__":
+            return {"ok": False, "error": err.strip() or f"文件不存在或无法读取: {resolved}"}
+
+        size_bytes = None
+        sha256_val = None
+        content = out
+        if include_sha and out.startswith("__META__ "):
+            first_nl = out.find("\n")
+            meta_line = out if first_nl == -1 else out[:first_nl]
+            content = "" if first_nl == -1 else out[first_nl + 1:]
+            parts = meta_line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                size_bytes = int(parts[1])
+            if len(parts) >= 3:
+                sha256_val = parts[2]
+
+        audit_actor(
+            act,
+            "file.read",
+            target_type="server",
+            target_id=int(server_id),
+            target_name=server["name"],
+            detail=f"path={resolved} encoding={enc}",
+        )
+        res_obj: Dict[str, Any] = {
+            "ok": True,
+            "server_id": int(server_id),
+            "path": resolved,
+            "encoding": enc,
+            "content": content,
+        }
+        if size_bytes is not None:
+            res_obj["size_bytes"] = size_bytes
+        if sha256_val:
+            res_obj["sha256"] = sha256_val
+        return res_obj
+
+    if name == "run_remote_command":
+        import shlex
+        server_id = int(args["server_id"])
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return {"ok": False, "error": "command 不能为空"}
+        server = db.get_server(server_id, include_password=True)
+        if not server:
+            return {"ok": False, "error": f"服务器 {server_id} 不存在"}
+        timeout = max(1, min(60, int(args.get("timeout") or 20)))
+        cwd = str(args.get("cwd") or "").strip()
+        exec_cmd = f"cd {shlex.quote(cwd)} && {command}" if cwd else command
+        code, out, err = ssh_manager.exec_command(server, exec_cmd, timeout=timeout)
+        max_bytes = 131072
+        truncated = len(out) > max_bytes or len(err) > max_bytes
+        audit_actor(
+            act,
+            "server.exec",
+            target_type="server",
+            target_id=server_id,
+            target_name=server["name"],
+            detail=command[:180],
+        )
+        return {
+            "ok": code == 0,
+            "server_id": server_id,
+            "exit_code": code,
+            "stdout": out[:max_bytes],
+            "stderr": err[:max_bytes],
+            "truncated": truncated,
+        }
+
+    if name == "list_audit_logs":
+        logs = db.list_audit_logs(
+            username=args.get("username"),
+            source=args.get("source"),
+            action=args.get("action"),
+            limit=int(args.get("limit", 50)),
+        )
+        return {"logs": logs}
+
+    raise ValueError(f"未知工具: {name}")
+
+
+def handle_mcp_message(
+    payload: Dict[str, Any],
+    actor: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Process a single MCP JSON-RPC 2.0 request/notification."""
+    req_id = payload.get("id")
+    method = payload.get("method", "")
+    params = payload.get("params") or {}
+
+    if method.startswith("notifications/"):
+        return None
+
+    def ok_resp(result: Any) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    def err_resp(code: int, message: str) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+    if method == "initialize":
+        client_ver = params.get("protocolVersion") or MCP_PROTOCOL_VERSION
+        return ok_resp(
+            {
+                "protocolVersion": client_ver,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                },
+                "serverInfo": {
+                    "name": "clusterpilot-mcp",
+                    "version": __version__,
+                },
+            }
+        )
+
+    if method == "ping":
+        return ok_resp({})
+
+    if method == "tools/list":
+        return ok_resp({"tools": TOOLS_SPEC})
+
+    if method == "tools/call":
+        tool_name = params.get("name", "")
+        tool_args = params.get("arguments") or {}
+        try:
+            data = _execute_tool(tool_name, tool_args, actor=actor)
+            return ok_resp(
+                {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(data, ensure_ascii=False, indent=2),
+                        }
+                    ],
+                    "isError": False,
+                }
+            )
+        except Exception as exc:
+            return ok_resp(
+                {
+                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "isError": True,
+                }
+            )
+
+    if method == "resources/list":
+        return ok_resp(
+            {
+                "resources": [
+                    {
+                        "uri": "clusterpilot://summary",
+                        "name": "Cluster Summary",
+                        "description": "集群在线节点、GPU 分配、任务数量与占用程序总览",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uri": "clusterpilot://servers",
+                        "name": "Managed Servers",
+                        "description": "所有受管客机服务器的实时状态",
+                        "mimeType": "application/json",
+                    },
+                ]
+            }
+        )
+
+    if method == "resources/read":
+        uri = params.get("uri", "")
+        if uri == "clusterpilot://summary":
+            text = json.dumps(_cluster_summary_data(), ensure_ascii=False, indent=2)
+        elif uri == "clusterpilot://servers":
+            text = json.dumps(db.list_servers(), ensure_ascii=False, indent=2)
+        else:
+            return err_resp(-32602, f"Unknown resource URI: {uri}")
+        return ok_resp({"contents": [{"uri": uri, "mimeType": "application/json", "text": text}]})
+
+    return err_resp(-32601, f"Method not found: {method}")
+
+
+# ---------------- FastAPI Router (Streamable HTTP + Legacy SSE) ----------------
+
+router = APIRouter(prefix=BASE_PATH)
+_sse_sessions: Dict[str, Dict[str, Any]] = {}
+
+
+@router.post("/mcp")
+async def mcp_streamable_http(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    api_key: Optional[str] = Query(default=None),
+    mcp_session_id: Optional[str] = Header(default=None, alias="Mcp-Session-Id"),
+):
+    """MCP Streamable HTTP endpoint (POST {BASE_PATH}/mcp). Requires personal MCP Key."""
+    actor = resolve_mcp_actor(authorization, api_key, ip_address=get_client_ip(request))
+    body = await request.json()
+    session_id = mcp_session_id or uuid.uuid4().hex
+
+    if isinstance(body, list):
+        responses = []
+        for item in body:
+            resp = await asyncio.to_thread(handle_mcp_message, item, actor)
+            if resp is not None:
+                responses.append(resp)
+        return JSONResponse(content=responses, headers={"Mcp-Session-Id": session_id})
+
+    resp = await asyncio.to_thread(handle_mcp_message, body, actor)
+    if resp is None:
+        return JSONResponse(status_code=202, content={"ok": True}, headers={"Mcp-Session-Id": session_id})
+    return JSONResponse(content=resp, headers={"Mcp-Session-Id": session_id})
+
+
+@router.get("/mcp/sse")
+async def mcp_sse_stream(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    api_key: Optional[str] = Query(default=None),
+):
+    """Legacy MCP SSE endpoint (GET {BASE_PATH}/mcp/sse). Requires personal MCP Key."""
+    actor = resolve_mcp_actor(authorization, api_key, ip_address=get_client_ip(request))
+    session_id = uuid.uuid4().hex
+    queue: asyncio.Queue = asyncio.Queue()
+    _sse_sessions[session_id] = {"queue": queue, "actor": actor}
+
+    async def event_generator():
+        try:
+            yield f"event: endpoint\ndata: {BASE_PATH}/mcp/messages?session_id={session_id}\n\n"
+            while True:
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=25.0)
+                    yield f"event: message\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            _sse_sessions.pop(session_id, None)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/mcp/messages")
+async def mcp_sse_messages(
+    request: Request,
+    session_id: str = Query(...),
+    authorization: Optional[str] = Header(default=None),
+    api_key: Optional[str] = Query(default=None),
+):
+    """Legacy MCP SSE message receiver (POST {BASE_PATH}/mcp/messages?session_id=...)."""
+    sess = _sse_sessions.get(session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail="SSE session not found")
+    actor = sess["actor"]
+    if authorization or api_key:
+        actor = resolve_mcp_actor(authorization, api_key, ip_address=get_client_ip(request))
+    body = await request.json()
+    resp = await asyncio.to_thread(handle_mcp_message, body, actor)
+    if resp is not None:
+        await sess["queue"].put(resp)
+    return JSONResponse(status_code=202, content={"ok": True})
+
+
+@router.get("/api/mcp/info")
+def mcp_info(request: Request) -> Dict[str, Any]:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    base = f"{proto}://{host}{BASE_PATH}".rstrip("/")
+    return {
+        "protocol_version": MCP_PROTOCOL_VERSION,
+        "base_path": BASE_PATH,
+        "streamable_http_url": f"{base}/mcp",
+        "sse_url": f"{base}/mcp/sse",
+        "auth_required": True,
+        "tools": [{"name": t["name"], "description": t["description"]} for t in TOOLS_SPEC],
+    }

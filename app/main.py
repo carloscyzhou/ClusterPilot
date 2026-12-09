@@ -1,0 +1,1442 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from app import __version__
+from app import database as db
+from app.auth import (
+    _extract_bearer,
+    audit_web,
+    get_current_user,
+    require_admin,
+)
+from app.config import BASE_PATH, MONITOR_INTERVAL, SCHEDULER_INTERVAL, UPLOAD_DIR, ensure_dirs
+from app.mcp_server import _cluster_summary_data, router as mcp_router
+from app.models import (
+    ChangePasswordRequest,
+    LoginRequest,
+    McpKeyCreateRequest,
+    OccupancyActionRequest,
+    OccupancyConfig,
+    ProxyCreate,
+    ProxyUpdate,
+    RegisterRequest,
+    ServerCreate,
+    ServerUpdate,
+    TaskControlRequest,
+    TaskCreate,
+    TaskUpdate,
+    UserCreateRequest,
+    UserUpdateRequest,
+)
+from app.occupancy import (
+    apply_occupancy_config_smoothly,
+    deploy_occupier,
+    ensure_worker_environment,
+    get_bootstrap_logs,
+    get_occupier_logs,
+    start_occupier,
+    stop_occupier,
+)
+from app.scheduler import (
+    _check_server_deadline_fit,
+    cleanup_task_files,
+    control_task as sched_control_task,
+    diagnose_unschedulable_task,
+    dispatch_queued_tasks,
+    get_task_logs as sched_get_task_logs,
+    normalize_task_resources_from_command,
+    poll_all_servers,
+    poll_server,
+)
+from app.ssh_manager import ssh_manager
+from app.ssh_session_mgr import http_ssh_mgr, kill_persistent_shell, open_persistent_shell
+from app.ws_manager import build_cluster_snapshot, build_server_detail_snapshot, ws_manager
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("clusterpilot")
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+async def _monitor_loop(stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.to_thread(poll_all_servers)
+            await ws_manager.broadcast_state()
+        except Exception:
+            logger.exception("Monitor loop error")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=MONITOR_INTERVAL)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _scheduler_loop(stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            dispatched = await asyncio.to_thread(dispatch_queued_tasks)
+            if dispatched > 0:
+                await ws_manager.broadcast_state()
+        except Exception:
+            logger.exception("Scheduler loop error")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=SCHEDULER_INTERVAL)
+        except asyncio.TimeoutError:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ensure_dirs()
+    db.init_db()
+    stop_event = asyncio.Event()
+    bg_tasks: List[asyncio.Task] = []
+    if os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+        bg_tasks.append(asyncio.create_task(_monitor_loop(stop_event)))
+        bg_tasks.append(asyncio.create_task(_scheduler_loop(stop_event)))
+    logger.info("ClusterPilot v%s started (BASE_PATH=%s)", __version__, BASE_PATH or "/")
+    try:
+        yield
+    finally:
+        stop_event.set()
+        for t in bg_tasks:
+            t.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        http_ssh_mgr.close_all()
+        ssh_manager.close_all()
+
+
+app = FastAPI(
+    title="ClusterPilot - 多服务器训练任务管理平台",
+    version=__version__,
+    lifespan=lifespan,
+    docs_url=f"{BASE_PATH}/docs",
+    openapi_url=f"{BASE_PATH}/openapi.json",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+api_router = APIRouter(prefix=BASE_PATH)
+
+if STATIC_DIR.exists():
+    app.mount(f"{BASE_PATH}/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+if BASE_PATH:
+    @app.get("/", include_in_schema=False)
+    def root_redirect():
+        return RedirectResponse(url=f"{BASE_PATH}/")
+
+
+@api_router.get("", include_in_schema=False)
+@api_router.get("/", include_in_schema=False)
+def serve_index():
+    index_file = STATIC_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="Frontend not found")
+    return FileResponse(str(index_file))
+
+
+@api_router.get("/api/health")
+def health() -> Dict[str, Any]:
+    return {"status": "ok", "version": __version__, "base_path": BASE_PATH}
+
+
+# ---------------- WebSockets (Live State + Interactive Web SSH) ----------------
+
+@api_router.websocket("/ws/live")
+async def websocket_live(ws: WebSocket, token: str = Query(default="")):
+    user = db.get_user_by_session_token(token)
+    if not user:
+        await ws.close(code=4401)
+        return
+    await ws_manager.connect(ws, user)
+    try:
+        await ws_manager.send_snapshot(ws)
+        while True:
+            msg = await ws.receive_json()
+            mtype = msg.get("type")
+            if mtype == "subscribe_server":
+                sid = msg.get("server_id")
+                ws_manager.set_subscribed_server(ws, int(sid) if sid is not None else None)
+                if sid is not None:
+                    await ws_manager.send_server_detail(ws, int(sid))
+            elif mtype == "ping":
+                await ws.send_json({"type": "pong", "ts": time.time()})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        ws_manager.disconnect(ws)
+
+
+@api_router.websocket("/ws/ssh/{server_id}")
+async def websocket_ssh(
+    ws: WebSocket,
+    server_id: int,
+    token: str = Query(default=""),
+    cols: int = Query(default=120),
+    rows: int = Query(default=32),
+    session_key: str = Query(default=""),
+):
+    """Interactive Web SSH terminal over WebSocket bridged to persistent Paramiko PTY."""
+    user = db.get_user_by_session_token(token)
+    if not user:
+        await ws.close(code=4401)
+        return
+
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        await ws.close(code=4404)
+        return
+
+    await ws.accept()
+    db.record_audit_log(
+        action="ssh.open",
+        username=user["username"],
+        user_id=user["id"],
+        source="web",
+        target_type="server",
+        target_id=server_id,
+        target_name=server["name"],
+        detail=f"host={server['host']}:{server['port']}",
+        ip_address=ws.client.host if ws.client else "",
+    )
+
+    ssh_client = None
+    channel = None
+    try:
+        ssh_client = await asyncio.to_thread(ssh_manager._connect, server)
+        channel, is_persistent = await asyncio.to_thread(
+            open_persistent_shell,
+            ssh_client,
+            session_key,
+            cols,
+            rows,
+        )
+        channel.settimeout(0.05)
+        mode_note = "（断连自动恢复）" if is_persistent else ""
+        await ws.send_json({
+            "type": "status",
+            "connected": True,
+            "persistent": is_persistent,
+            "message": f"已连接到 {server['username']}@{server['host']}:{server['port']}{mode_note}",
+        })
+
+        stop_reader = asyncio.Event()
+
+        async def _pty_reader():
+            last_ping = time.time()
+            while not stop_reader.is_set():
+                if channel.closed or channel.exit_status_ready():
+                    try:
+                        await ws.send_json({"type": "status", "connected": False, "message": "SSH 会话已结束"})
+                    except Exception:
+                        pass
+                    break
+                if channel.recv_ready():
+                    data = await asyncio.to_thread(channel.recv, 4096)
+                    if not data:
+                        break
+                    await ws.send_json({"type": "output", "data": data.decode("utf-8", errors="replace")})
+                    last_ping = time.time()
+                else:
+                    if time.time() - last_ping > 20:
+                        try:
+                            await ws.send_json({"type": "ping"})
+                        except Exception:
+                            break
+                        last_ping = time.time()
+                    await asyncio.sleep(0.03)
+
+        reader_task = asyncio.create_task(_pty_reader())
+        try:
+            while True:
+                msg = await ws.receive_json()
+                mtype = msg.get("type")
+                if mtype == "input" and msg.get("data"):
+                    await asyncio.to_thread(channel.send, msg["data"])
+                elif mtype == "resize":
+                    c = max(40, min(int(msg.get("cols", 120)), 300))
+                    r = max(10, min(int(msg.get("rows", 32)), 120))
+                    await asyncio.to_thread(channel.resize_pty, c, r)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            stop_reader.set()
+            reader_task.cancel()
+            await asyncio.gather(reader_task, return_exceptions=True)
+    except Exception as exc:
+        try:
+            await ws.send_json({"type": "error", "message": f"SSH 连接失败: {exc}"})
+        except Exception:
+            pass
+    finally:
+        if channel:
+            try:
+                channel.close()
+            except Exception:
+                pass
+        if ssh_client:
+            try:
+                ssh_client.close()
+            except Exception:
+                pass
+
+
+# ---------------- Auth ----------------
+
+@api_router.post("/api/auth/login")
+def login(payload: LoginRequest, request: Request) -> Dict[str, Any]:
+    user = db.authenticate_user(payload.username.strip(), payload.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    token = db.create_session(int(user["id"]))
+    audit_web(user, "auth.login", target_type="user", target_id=user["id"], target_name=user["username"], request=request)
+    return {"token": token, "user": user}
+
+
+@api_router.post("/api/auth/register")
+def register(_payload: RegisterRequest) -> Dict[str, Any]:
+    raise HTTPException(status_code=403, detail="已关闭自助注册，请联系管理员创建账号")
+
+
+@api_router.post("/api/auth/logout")
+def logout(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    db.revoke_session(_extract_bearer(authorization))
+    audit_web(user, "auth.logout", target_type="user", target_id=user["id"], target_name=user["username"], request=request)
+    return {"ok": True}
+
+
+@api_router.get("/api/auth/me")
+def me(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return user
+
+
+@api_router.post("/api/auth/password")
+def change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    ok, msg = db.change_user_password(int(user["id"]), payload.old_password, payload.new_password)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    audit_web(user, "auth.change_password", target_type="user", target_id=user["id"], target_name=user["username"], request=request)
+    return {"ok": True, "message": msg}
+
+
+# ---------------- Users (Admin) ----------------
+
+@api_router.get("/api/users")
+def list_users(_admin: Dict[str, Any] = Depends(require_admin)) -> List[Dict[str, Any]]:
+    return db.list_users()
+
+
+@api_router.post("/api/users")
+def create_user(
+    payload: UserCreateRequest,
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    try:
+        created = db.create_user(
+            username=payload.username.strip(),
+            password=payload.password,
+            display_name=payload.display_name.strip() or payload.username.strip(),
+            role=payload.role,
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"用户名 '{payload.username}' 已存在")
+    audit_web(
+        admin,
+        "user.create",
+        target_type="user",
+        target_id=created["id"],
+        target_name=created["username"],
+        detail=f"role={created['role']}",
+        request=request,
+    )
+    return created
+
+
+@api_router.put("/api/users/{user_id}")
+@api_router.post("/api/users/{user_id}/update")
+def update_user(
+    user_id: int,
+    payload: UserUpdateRequest,
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    existing = db.get_user(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    updates = payload.model_dump(exclude_unset=True)
+    if int(admin["id"]) == user_id:
+        if updates.get("is_active") is False:
+            raise HTTPException(status_code=400, detail="不能禁用当前登录的管理员账号")
+        if "role" in updates and updates["role"] != "admin":
+            raise HTTPException(status_code=400, detail="不能将当前登录的管理员降级为普通成员")
+    updated = db.update_user(user_id, updates)
+    audit_web(
+        admin,
+        "user.update",
+        target_type="user",
+        target_id=user_id,
+        target_name=existing["username"],
+        detail=f"fields={','.join(k for k in updates.keys() if k != 'password')}",
+        request=request,
+    )
+    return updated or existing
+
+
+@api_router.delete("/api/users/{user_id}")
+@api_router.post("/api/users/{user_id}/delete")
+def delete_user(
+    user_id: int,
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    if int(admin["id"]) == user_id:
+        raise HTTPException(status_code=400, detail="不能删除当前登录的管理员账号")
+    existing = db.get_user(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    db.delete_user(user_id)
+    audit_web(
+        admin,
+        "user.delete",
+        target_type="user",
+        target_id=user_id,
+        target_name=existing["username"],
+        request=request,
+    )
+    return {"ok": True, "id": user_id}
+
+
+# ---------------- Personal MCP Keys ----------------
+
+@api_router.get("/api/mcp-keys")
+def list_mcp_keys(
+    all_users: bool = Query(default=False),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    if all_users and user.get("role") == "admin":
+        return db.list_mcp_keys(user_id=None)
+    return db.list_mcp_keys(user_id=int(user["id"]))
+
+
+@api_router.post("/api/mcp-keys")
+def create_mcp_key(
+    payload: McpKeyCreateRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    created = db.create_mcp_key(
+        user_id=int(user["id"]),
+        name=payload.name.strip(),
+        expires_in_days=payload.expires_in_days,
+    )
+    audit_web(
+        user,
+        "mcp_key.create",
+        target_type="mcp_key",
+        target_id=created["id"],
+        target_name=created["name"],
+        detail=f"prefix={created['key_prefix']}",
+        request=request,
+    )
+    return created
+
+
+@api_router.delete("/api/mcp-keys/{key_id}")
+@api_router.post("/api/mcp-keys/{key_id}/delete")
+def delete_mcp_key(
+    key_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    owner_filter = None if user.get("role") == "admin" else int(user["id"])
+    deleted = db.delete_mcp_key(key_id, user_id=owner_filter)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="MCP Key 不存在或无权限删除")
+    audit_web(
+        user,
+        "mcp_key.delete",
+        target_type="mcp_key",
+        target_id=key_id,
+        request=request,
+    )
+    return {"ok": True, "id": key_id}
+
+
+# ---------------- Audit Logs ----------------
+
+@api_router.get("/api/audit-logs")
+def get_audit_logs(
+    username: Optional[str] = Query(default=None),
+    source: Optional[str] = Query(default=None),
+    action: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    return db.list_audit_logs(username=username, source=source, action=action, limit=limit, offset=offset)
+
+
+# ---------------- Cluster Summary & Global Occupancy ----------------
+
+@api_router.get("/api/summary")
+def cluster_summary(_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return _cluster_summary_data()
+
+
+@api_router.get("/api/settings/occupancy")
+def get_global_occupancy(_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return db.get_default_occupancy_config()
+
+
+@api_router.put("/api/settings/occupancy")
+@api_router.post("/api/settings/occupancy/update")
+def update_global_occupancy(
+    cfg: OccupancyConfig,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    res = db.set_default_occupancy_config(cfg.model_dump())
+    audit_web(
+        user,
+        "occupancy.update_defaults",
+        target_type="settings",
+        target_name="default_occupancy_config",
+        detail=f"enabled={res['enabled']} gpu_mem={res['gpu_memory_ratio']} gpu_util={res['gpu_util_target']}%",
+        request=request,
+    )
+    return res
+
+
+# ---------------- Network Proxies ----------------
+
+@api_router.get("/api/proxies")
+def list_proxies_endpoint(_user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    return db.list_proxies()
+
+
+@api_router.post("/api/proxies")
+def create_proxy_endpoint(
+    payload: ProxyCreate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    try:
+        created = db.create_proxy(payload.model_dump())
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"代理名称 '{payload.name}' 已存在")
+    audit_web(
+        user,
+        "proxy.create",
+        target_type="proxy",
+        target_id=created["id"],
+        target_name=created["name"],
+        detail=f"url={created['url']}",
+        request=request,
+    )
+    return created
+
+
+@api_router.put("/api/proxies/{proxy_id}")
+@api_router.post("/api/proxies/{proxy_id}/update")
+def update_proxy_endpoint(
+    proxy_id: int,
+    payload: ProxyUpdate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_proxy(proxy_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="代理配置不存在")
+    updates = payload.model_dump(exclude_unset=True)
+    try:
+        updated = db.update_proxy(proxy_id, updates)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="代理名称冲突")
+    # Close SSH pools on servers using this proxy so they reconnect with new proxy URL
+    for s in db.list_servers():
+        if s.get("proxy_id") == proxy_id:
+            ssh_manager.close_server(int(s["id"]))
+    audit_web(
+        user,
+        "proxy.update",
+        target_type="proxy",
+        target_id=proxy_id,
+        target_name=(updated or existing)["name"],
+        detail=f"fields={','.join(updates.keys())}",
+        request=request,
+    )
+    ws_manager.schedule_broadcast()
+    return updated or existing
+
+
+@api_router.delete("/api/proxies/{proxy_id}")
+@api_router.post("/api/proxies/{proxy_id}/delete")
+def delete_proxy_endpoint(
+    proxy_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_proxy(proxy_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="代理配置不存在")
+    for s in db.list_servers():
+        if s.get("proxy_id") == proxy_id:
+            ssh_manager.close_server(int(s["id"]))
+    db.delete_proxy(proxy_id)
+    audit_web(
+        user,
+        "proxy.delete",
+        target_type="proxy",
+        target_id=proxy_id,
+        target_name=existing["name"],
+        request=request,
+    )
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "id": proxy_id}
+
+
+@api_router.post("/api/proxies/{proxy_id}/test")
+async def test_proxy_endpoint(
+    proxy_id: int,
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    import socket as _sock
+    from urllib.parse import urlparse
+    p = db.get_proxy(proxy_id)
+    if not p:
+        raise HTTPException(status_code=404, detail="代理配置不存在")
+    raw = p["url"].strip()
+    parsed = urlparse(raw if "://" in raw else "http://" + raw)
+    host = parsed.hostname
+    port = parsed.port or (1080 if (parsed.scheme or "").startswith("socks") else 8080)
+    if not host:
+        return {"ok": False, "message": f"无效代理地址: {raw}"}
+
+    def _probe():
+        t0 = time.perf_counter()
+        s = _sock.create_connection((host, int(port)), timeout=5)
+        s.close()
+        return round((time.perf_counter() - t0) * 1000, 1)
+
+    try:
+        ms = await asyncio.to_thread(_probe)
+        return {"ok": True, "message": f"代理端口可达 ({host}:{port}, {ms} ms)"}
+    except Exception as exc:
+        return {"ok": False, "message": f"代理连接失败 ({host}:{port}): {exc}"}
+
+
+# ---------------- Servers ----------------
+
+@api_router.get("/api/servers")
+def list_servers(_user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    servers = db.list_servers()
+    for s in servers:
+        s["active_tasks"] = db.count_active_tasks_on_server(int(s["id"]))
+        s["allocated_gpus"] = db.get_allocated_gpus_on_server(int(s["id"]))
+    return servers
+
+
+@api_router.post("/api/servers/reorder")
+def reorder_servers_endpoint(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    raw_ids = payload.get("server_ids") or []
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(status_code=400, detail="请提供有效的客机 ID 排序列表")
+    try:
+        ordered_ids = [int(x) for x in raw_ids]
+    except Exception:
+        raise HTTPException(status_code=400, detail="客机 ID 必须为整数")
+    servers = db.reorder_servers(ordered_ids)
+    audit_web(
+        user,
+        "server.reorder",
+        target_type="server",
+        detail=f"order={','.join(str(i) for i in ordered_ids)}",
+        request=request,
+    )
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "servers": servers}
+
+
+@api_router.post("/api/servers")
+async def create_server(
+    payload: ServerCreate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    try:
+        server = db.create_server(payload.model_dump())
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"服务器名称 '{payload.name}' 已存在")
+    audit_web(
+        user,
+        "server.create",
+        target_type="server",
+        target_id=server["id"],
+        target_name=server["name"],
+        detail=f"host={server['host']}:{server['port']} release_at={server.get('release_at') or '无期限'}",
+        request=request,
+    )
+    full = db.get_server(int(server["id"]), include_password=True)
+    if full and os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+        async def _probe_once():
+            await asyncio.to_thread(poll_server, full)
+            await ws_manager.broadcast_state()
+        asyncio.create_task(_probe_once())
+    ws_manager.schedule_broadcast()
+    return server
+
+
+@api_router.get("/api/servers/{server_id}")
+def get_server(server_id: int, _user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    server = db.get_server(server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    server["active_tasks"] = db.count_active_tasks_on_server(server_id)
+    server["allocated_gpus"] = db.get_allocated_gpus_on_server(server_id)
+    server["history"] = db.get_metric_history(server_id, limit=60)
+    return server
+
+
+@api_router.put("/api/servers/{server_id}")
+@api_router.post("/api/servers/{server_id}/update")
+async def update_server(
+    server_id: int,
+    payload: ServerUpdate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_server(server_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    updates = payload.model_dump(exclude_unset=True)
+    # Only reset env_status if target machine identity (host/port/username) actually changed;
+    # password or release_at changes do NOT require re-checking environment!
+    endpoint_changed = any(
+        k in updates and updates[k] != existing.get(k)
+        for k in ("host", "port", "username")
+    )
+    if endpoint_changed:
+        updates["env_status"] = "pending"
+        updates["env_message"] = ""
+    try:
+        updated = db.update_server(server_id, updates)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="服务器名称冲突")
+    if any(k in updates for k in ("host", "port", "username", "password", "proxy_id", "clear_proxy", "use_proxy", "proxy_url")):
+        ssh_manager.close_server(server_id)
+    audit_web(
+        user,
+        "server.update",
+        target_type="server",
+        target_id=server_id,
+        target_name=(updated or existing)["name"],
+        detail=f"fields={','.join(k for k in updates.keys() if k != 'password')}",
+        request=request,
+    )
+    # Dynamically re-evaluate queued tasks if lease deadline/buffer changed (e.g. server renewed!)
+    if any(k in updates for k in ("release_at", "clear_release_at", "release_buffer_minutes")):
+        if os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+            async def _recheck_queue():
+                await asyncio.to_thread(dispatch_queued_tasks)
+                await ws_manager.broadcast_state()
+            asyncio.create_task(_recheck_queue())
+    ws_manager.schedule_broadcast()
+    return updated or existing
+
+
+@api_router.delete("/api/servers/{server_id}")
+@api_router.post("/api/servers/{server_id}/delete")
+async def delete_server(
+    server_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_server(server_id)
+    ssh_manager.close_server(server_id)
+    if not db.delete_server(server_id):
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    audit_web(
+        user,
+        "server.delete",
+        target_type="server",
+        target_id=server_id,
+        target_name=existing["name"] if existing else str(server_id),
+        request=request,
+    )
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "id": server_id}
+
+
+@api_router.post("/api/servers/{server_id}/test")
+async def test_server(
+    server_id: int,
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    ok, msg, latency_ms = await asyncio.to_thread(ssh_manager.test_connection, server)
+    return {"ok": ok, "message": msg, "latency_ms": latency_ms}
+
+
+@api_router.post("/api/servers/{server_id}/bootstrap")
+async def bootstrap_server_env(
+    server_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    ok, py_path, msg = await asyncio.to_thread(ensure_worker_environment, server, True)
+    audit_web(
+        user,
+        "server.bootstrap_env",
+        target_type="server",
+        target_id=server_id,
+        target_name=server["name"],
+        detail=f"ok={ok} python={py_path} {msg}",
+        request=request,
+    )
+    await ws_manager.broadcast_state()
+    return {"ok": ok, "python_path": py_path, "message": msg}
+
+
+@api_router.get("/api/servers/{server_id}/bootstrap/logs")
+async def bootstrap_server_logs(
+    server_id: int,
+    lines: int = Query(default=150, ge=10, le=2000),
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    logs = await asyncio.to_thread(get_bootstrap_logs, server, lines)
+    return {
+        "ok": True,
+        "env_status": server.get("env_status", "pending"),
+        "env_message": server.get("env_message", ""),
+        "logs": logs,
+    }
+
+
+@api_router.get("/api/servers/{server_id}/detail")
+async def server_detail(
+    server_id: int,
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    detail = await asyncio.to_thread(build_server_detail_snapshot, server_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    return detail
+
+
+@api_router.post("/api/servers/{server_id}/processes/{pid}/kill")
+async def kill_server_process(
+    server_id: int,
+    pid: int,
+    request: Request,
+    force: bool = Query(default=False),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    ok, msg = await asyncio.to_thread(ssh_manager.kill_remote_process, server, pid, force)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    audit_web(
+        user,
+        "process.kill",
+        target_type="server",
+        target_id=server_id,
+        target_name=server["name"],
+        detail=f"pid={pid} signal={'SIGKILL' if force else 'SIGTERM'}",
+        request=request,
+    )
+    await ws_manager.broadcast_state()
+    return {"ok": True, "message": msg}
+
+
+# ---------------- Occupancy Control ----------------
+
+@api_router.put("/api/servers/{server_id}/occupancy")
+@api_router.post("/api/servers/{server_id}/occupancy/update")
+async def update_server_occupancy(
+    server_id: int,
+    cfg: OccupancyConfig,
+    request: Request,
+    apply_now: bool = Query(default=False),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server = db.get_server(server_id)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    updated = db.update_server(server_id, {"occupancy_config": cfg.model_dump()})
+    msg = "占用参数已保存"
+    if apply_now and updated:
+        full = db.get_server(server_id, include_password=True)
+        if full:
+            async def _apply_bg():
+                await asyncio.to_thread(apply_occupancy_config_smoothly, full)
+                await ws_manager.broadcast_state()
+            asyncio.create_task(_apply_bg())
+            msg = "占用参数已保存，正在平滑热更新至客机守护进程"
+    audit_web(
+        user,
+        "occupancy.configure",
+        target_type="server",
+        target_id=server_id,
+        target_name=server["name"],
+        detail=f"enabled={cfg.enabled} gpu_mem={cfg.gpu_memory_ratio} gpu_util={cfg.gpu_util_target}%",
+        request=request,
+    )
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "message": msg, "server": updated}
+
+
+@api_router.post("/api/servers/{server_id}/occupancy/action")
+async def occupancy_action(
+    server_id: int,
+    req: OccupancyActionRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    if req.action == "deploy":
+        ok, msg = await asyncio.to_thread(deploy_occupier, server, True)
+    elif req.action == "start":
+        ok, msg = await asyncio.to_thread(start_occupier, server, False)
+    elif req.action == "stop":
+        ok, msg = await asyncio.to_thread(stop_occupier, server)
+    elif req.action == "restart":
+        await asyncio.to_thread(stop_occupier, server)
+        ok, msg = await asyncio.to_thread(start_occupier, server, False)
+    else:
+        raise HTTPException(status_code=400, detail="未知操作")
+    audit_web(
+        user,
+        f"occupancy.{req.action}",
+        target_type="server",
+        target_id=server_id,
+        target_name=server["name"],
+        detail=msg,
+        request=request,
+    )
+    await ws_manager.broadcast_state()
+    return {"ok": ok, "message": msg, "server": db.get_server(server_id)}
+
+
+@api_router.get("/api/servers/{server_id}/occupancy/logs")
+async def occupancy_logs(
+    server_id: int,
+    lines: int = Query(default=80, ge=10, le=2000),
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    logs = await asyncio.to_thread(get_occupier_logs, server, lines)
+    return {"ok": True, "logs": logs}
+
+
+# ---------------- Tasks ----------------
+
+def _save_upload_file(task_id: int, upload: UploadFile) -> tuple[str, str]:
+    ensure_dirs()
+    safe_name = os.path.basename(upload.filename or "script.py")
+    dest_dir = UPLOAD_DIR / f"task_{task_id}"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / safe_name
+    content = upload.file.read()
+    dest_path.write_bytes(content)
+    return safe_name, str(dest_path)
+
+
+def _validate_manual_deadline(server_id: Optional[int], estimated_duration_minutes: int) -> None:
+    if not server_id:
+        return
+    srv = db.get_server(int(server_id))
+    if not srv:
+        raise HTTPException(status_code=404, detail="指定的目标客机不存在")
+    fits, _ = _check_server_deadline_fit(srv, estimated_duration_minutes)
+    if not fits:
+        raise HTTPException(
+            status_code=400,
+            detail=f"客机「{srv['name']}」已到期或剩余可用时间不足以跑完预计 {estimated_duration_minutes} 分钟的任务，请更换客机或调整预计时长",
+        )
+
+
+@api_router.get("/api/tasks")
+def list_tasks(
+    status: Optional[str] = Query(default=None),
+    server_id: Optional[int] = Query(default=None),
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> List[Dict[str, Any]]:
+    tasks = db.list_tasks(status=status, server_id=server_id)
+    servers_by_id = {int(s["id"]): s for s in db.list_servers()}
+    now = time.time()
+    for t in tasks:
+        srv = servers_by_id.get(t["assigned_server_id"]) or servers_by_id.get(t["server_id"])
+        t["server_name"] = srv["name"] if srv else ""
+        t["server_release_at"] = srv.get("release_at") if srv else None
+        deadline_risk = False
+        if srv and srv.get("release_at") and t["status"] in ("running", "paused"):
+            est_s = int(t.get("estimated_duration_minutes") or 0) * 60
+            expected_end = (float(t["started_at"]) if t.get("started_at") else now) + est_s
+            if expected_end > float(srv["release_at"]):
+                deadline_risk = True
+        t["deadline_risk"] = deadline_risk
+    return tasks
+
+
+@api_router.post("/api/tasks")
+async def create_task_json(
+    payload: TaskCreate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    if payload.assign_mode == "manual":
+        if not payload.server_id:
+            raise HTTPException(status_code=400, detail="手动分配模式必须指定目标服务器")
+        _validate_manual_deadline(payload.server_id, payload.estimated_duration_minutes)
+    elif payload.server_id is not None and not db.get_server(int(payload.server_id)):
+        raise HTTPException(status_code=404, detail=f"指定的服务器 ID {payload.server_id} 不存在")
+    data = payload.model_dump()
+    warnings = normalize_task_resources_from_command(
+        data,
+        explicit_gpu_count=("gpu_count" in payload.model_fields_set),
+    )
+    data["created_by_user_id"] = user["id"]
+    data["created_by_username"] = user["username"]
+    task = db.create_task(data)
+    audit_web(
+        user,
+        "task.create",
+        target_type="task",
+        target_id=task["id"],
+        target_name=task["name"],
+        detail=f"mode={task['assign_mode']} gpu={task['gpu_count']} est={task['estimated_duration_minutes']}m",
+        request=request,
+    )
+    if task["status"] == "queued":
+        if os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+            await asyncio.to_thread(dispatch_queued_tasks)
+            task = db.get_task(int(task["id"])) or task
+        if task["status"] == "queued":
+            diag = diagnose_unschedulable_task(task)
+            if diag:
+                task = db.update_task(int(task["id"]), {"error_message": diag}) or task
+                warnings.append(diag)
+    ws_manager.schedule_broadcast()
+    if warnings:
+        task = dict(task)
+        task["warnings"] = warnings
+    return task
+
+
+@api_router.post("/api/tasks/upload")
+async def create_task_with_upload(
+    request: Request,
+    name: str = Form(...),
+    command: str = Form(...),
+    assign_mode: str = Form("auto"),
+    server_id: Optional[str] = Form(None),
+    gpu_count: int = Form(1),
+    min_gpu_mem_mb: int = Form(0),
+    gpu_indices: str = Form(""),
+    cpu_cores: int = Form(1),
+    estimated_duration_minutes: int = Form(60),
+    priority: int = Form(5),
+    env_vars_json: str = Form("{}"),
+    notes: str = Form(""),
+    auto_start: bool = Form(True),
+    file: Optional[UploadFile] = File(None),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    parsed_sid = int(server_id) if server_id and server_id.strip().isdigit() else None
+    if assign_mode == "manual":
+        if not parsed_sid:
+            raise HTTPException(status_code=400, detail="手动分配模式必须指定目标服务器")
+        _validate_manual_deadline(parsed_sid, estimated_duration_minutes)
+    try:
+        env_vars = json.loads(env_vars_json) if env_vars_json.strip() else {}
+        if not isinstance(env_vars, dict):
+            env_vars = {}
+    except Exception:
+        raise HTTPException(status_code=400, detail="环境变量 JSON 格式无效")
+
+    task_data = {
+        "name": name,
+        "command": command,
+        "assign_mode": assign_mode,
+        "server_id": parsed_sid,
+        "gpu_count": gpu_count,
+        "min_gpu_mem_mb": min_gpu_mem_mb,
+        "gpu_indices": gpu_indices,
+        "cpu_cores": cpu_cores,
+        "estimated_duration_minutes": estimated_duration_minutes,
+        "priority": priority,
+        "env_vars": env_vars,
+        "notes": notes,
+        "auto_start": auto_start,
+        "created_by_user_id": user["id"],
+        "created_by_username": user["username"],
+    }
+    warnings = normalize_task_resources_from_command(task_data, explicit_gpu_count=(gpu_count != 1))
+    task = db.create_task(task_data)
+    if file and file.filename:
+        fname, fpath = _save_upload_file(int(task["id"]), file)
+        task = db.update_task(int(task["id"]), {"upload_filename": fname, "upload_path": fpath}) or task
+
+    audit_web(
+        user,
+        "task.create",
+        target_type="task",
+        target_id=task["id"],
+        target_name=task["name"],
+        detail=f"mode={assign_mode} gpu={task['gpu_count']} est={estimated_duration_minutes}m file={task.get('upload_filename') or '无'}",
+        request=request,
+    )
+
+    if task["status"] == "queued":
+        if os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+            await asyncio.to_thread(dispatch_queued_tasks)
+            task = db.get_task(int(task["id"])) or task
+        if task["status"] == "queued":
+            diag = diagnose_unschedulable_task(task)
+            if diag:
+                task = db.update_task(int(task["id"]), {"error_message": diag}) or task
+                warnings.append(diag)
+    ws_manager.schedule_broadcast()
+    if warnings:
+        task = dict(task)
+        task["warnings"] = warnings
+    return task
+
+
+@api_router.get("/api/tasks/{task_id}")
+def get_task(task_id: int, _user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    task = db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return task
+
+
+@api_router.put("/api/tasks/{task_id}")
+@api_router.post("/api/tasks/{task_id}/update")
+async def update_task(
+    task_id: int,
+    payload: TaskUpdate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_task(task_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    updates = payload.model_dump(exclude_unset=True)
+    updated = db.update_task(task_id, updates)
+    audit_web(
+        user,
+        "task.update",
+        target_type="task",
+        target_id=task_id,
+        target_name=(updated or existing)["name"],
+        detail=f"fields={','.join(updates.keys())}",
+        request=request,
+    )
+    # Dynamically re-evaluate queued tasks when priority / resource requirements / target server change
+    if updated and updated.get("status") == "queued" and any(
+        k in updates for k in ("priority", "gpu_count", "min_gpu_mem_mb", "gpu_indices", "estimated_duration_minutes", "assign_mode", "server_id", "cpu_cores")
+    ):
+        if os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+            async def _recheck_task_queue():
+                await asyncio.to_thread(dispatch_queued_tasks)
+                await ws_manager.broadcast_state()
+            asyncio.create_task(_recheck_task_queue())
+    ws_manager.schedule_broadcast()
+    return updated or existing
+
+
+@api_router.post("/api/tasks/{task_id}/file")
+def replace_task_file(
+    task_id: int,
+    request: Request,
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_task(task_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    fname, fpath = _save_upload_file(task_id, file)
+    updated = db.update_task(task_id, {"upload_filename": fname, "upload_path": fpath})
+    audit_web(
+        user,
+        "task.upload_file",
+        target_type="task",
+        target_id=task_id,
+        target_name=existing["name"],
+        detail=f"file={fname}",
+        request=request,
+    )
+    return updated or existing
+
+
+@api_router.post("/api/tasks/{task_id}/control")
+async def control_task_endpoint(
+    task_id: int,
+    req: TaskControlRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_task(task_id)
+    ok, msg = await asyncio.to_thread(sched_control_task, task_id, req.action)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    audit_web(
+        user,
+        f"task.{req.action}",
+        target_type="task",
+        target_id=task_id,
+        target_name=existing["name"] if existing else str(task_id),
+        detail=msg,
+        request=request,
+    )
+    await ws_manager.broadcast_state()
+    return {"ok": True, "message": msg, "task": db.get_task(task_id)}
+
+
+@api_router.get("/api/tasks/{task_id}/logs")
+async def task_logs(
+    task_id: int,
+    lines: int = Query(default=200, ge=10, le=5000),
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    ok, logs = await asyncio.to_thread(sched_get_task_logs, task_id, lines)
+    if not ok:
+        raise HTTPException(status_code=404, detail=logs)
+    return {"ok": True, "logs": logs}
+
+
+@api_router.delete("/api/tasks/{task_id}")
+@api_router.post("/api/tasks/{task_id}/delete")
+async def delete_task(
+    task_id: int,
+    request: Request,
+    clean_remote: bool = Query(default=True),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    task = db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task["status"] in ("running", "paused"):
+        await asyncio.to_thread(sched_control_task, task_id, "stop")
+    await asyncio.to_thread(cleanup_task_files, task, clean_remote)
+    db.delete_task(task_id)
+    audit_web(
+        user,
+        "task.delete",
+        target_type="task",
+        target_id=task_id,
+        target_name=task["name"],
+        request=request,
+    )
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "id": task_id}
+
+
+# ---------------- SSE Persistent Push (works natively over IIS/HTTPS reverse proxy) ----------------
+
+@api_router.get("/api/events/stream")
+async def sse_events_stream(
+    request: Request,
+    token: str = Query(default=""),
+):
+    user = db.get_user_by_session_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="登录已失效")
+
+    q = ws_manager.subscribe_sse()
+
+    async def event_gen():
+        try:
+            # 2KB comment padding forces IIS ARR / reverse proxies to flush headers & stream immediately
+            yield ":" + (" " * 2048) + "\n\n"
+            snapshot = await asyncio.to_thread(build_cluster_snapshot)
+            yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    data_str = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"data: {data_str}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        except asyncio.CancelledError:
+            pass
+        finally:
+            ws_manager.unsubscribe_sse(q)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------------- HTTP Fallback Web SSH (works through IIS / strict proxies) ----------------
+
+@api_router.post("/api/ssh/sessions")
+async def create_http_ssh_session(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server_id = int(payload.get("server_id") or 0)
+    cols = int(payload.get("cols") or 120)
+    rows = int(payload.get("rows") or 32)
+    session_key = str(payload.get("session_key") or "").strip()
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    try:
+        sess = await asyncio.to_thread(http_ssh_mgr.create, server, int(user["id"]), cols, rows, session_key)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"SSH 连接失败: {exc}")
+    audit_web(
+        user,
+        "ssh.open",
+        target_type="server",
+        target_id=server_id,
+        target_name=server["name"],
+        detail="mode=http-pty",
+        request=request,
+    )
+    mode_note = "（断连自动恢复）" if getattr(sess, "persistent", False) else ""
+    return {
+        "session_id": sess.id,
+        "server_id": server_id,
+        "persistent": bool(getattr(sess, "persistent", False)),
+        "message": f"已连接至 {server['name']} ({server['username']}@{server['host']}:{server['port']}) [HTTPS 代理模式]{mode_note}",
+    }
+
+
+@api_router.get("/api/ssh/sessions/{session_id}/poll")
+async def poll_http_ssh_session(
+    session_id: str,
+    timeout: float = Query(default=1.2, ge=0.1, le=5.0),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    sess = http_ssh_mgr.get(session_id, int(user["id"]))
+    if not sess:
+        return {"output": "", "closed": True, "error": "SSH 会话不存在或已关闭"}
+    output, closed, err = await asyncio.to_thread(sess.poll, timeout)
+    if closed:
+        http_ssh_mgr.close(session_id, int(user["id"]))
+    return {"output": output, "closed": closed, "error": err}
+
+
+@api_router.post("/api/ssh/sessions/{session_id}/input")
+async def write_http_ssh_session(
+    session_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    sess = http_ssh_mgr.get(session_id, int(user["id"]))
+    if not sess:
+        raise HTTPException(status_code=404, detail="SSH 会话不存在或已关闭")
+    data = str(payload.get("data") or "")
+    if data:
+        try:
+            await asyncio.to_thread(sess.write, data)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True}
+
+
+@api_router.post("/api/ssh/sessions/{session_id}/resize")
+async def resize_http_ssh_session(
+    session_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    sess = http_ssh_mgr.get(session_id, int(user["id"]))
+    if not sess:
+        return {"ok": False}
+    cols = int(payload.get("cols") or 120)
+    rows = int(payload.get("rows") or 32)
+    await asyncio.to_thread(sess.resize, cols, rows)
+    return {"ok": True}
+
+
+@api_router.post("/api/ssh/sessions/{session_id}/close")
+async def close_http_ssh_session(
+    session_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    http_ssh_mgr.close(session_id, int(user["id"]))
+    return {"ok": True}
+
+
+@api_router.post("/api/ssh/persistent/kill")
+async def kill_persistent_ssh_session(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    server_id = int(payload.get("server_id") or 0)
+    session_key = str(payload.get("session_key") or "").strip()
+    server = db.get_server(server_id, include_password=True)
+    if server and session_key:
+        await asyncio.to_thread(kill_persistent_shell, server, session_key)
+    return {"ok": True}
+
+
+app.include_router(api_router)
+app.include_router(mcp_router)

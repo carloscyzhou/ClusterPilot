@@ -1,0 +1,1168 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from app.config import DB_PATH, METRICS_RETENTION_HOURS, ensure_dirs
+from app.crypto import decrypt_secret, encrypt_secret
+from app.models import OccupancyConfig
+
+_lock = threading.RLock()
+
+
+def _now() -> float:
+    return time.time()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"pbkdf2_sha256${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algo, salt, expected = stored_hash.split("$", 2)
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+        return hmac.compare_digest(dk.hex(), expected)
+    except Exception:
+        return False
+
+
+def hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _get_conn() -> sqlite3.Connection:
+    ensure_dirs()
+    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+@contextmanager
+def db_session() -> Iterator[sqlite3.Connection]:
+    with _lock:
+        conn = _get_conn()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if col not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+def init_db() -> None:
+    with db_session() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                last_login_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                key_prefix TEXT NOT NULL,
+                key_hash TEXT NOT NULL UNIQUE,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                last_used_at REAL,
+                expires_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                username TEXT NOT NULL DEFAULT 'system',
+                source TEXT NOT NULL DEFAULT 'web',
+                mcp_key_name TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL DEFAULT '',
+                target_id TEXT NOT NULL DEFAULT '',
+                target_name TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                ip_address TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(username, ts DESC);
+
+            CREATE TABLE IF NOT EXISTS servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL,
+                password_enc TEXT NOT NULL,
+                work_dir TEXT NOT NULL DEFAULT '~/clusterpilot_tasks',
+                max_concurrent_tasks INTEGER NOT NULL DEFAULT 2,
+                release_at REAL,
+                release_buffer_minutes INTEGER NOT NULL DEFAULT 10,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                notes TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'unknown',
+                last_metrics_json TEXT NOT NULL DEFAULT '{}',
+                last_heartbeat REAL,
+                last_error TEXT NOT NULL DEFAULT '',
+                occupancy_config_json TEXT NOT NULL DEFAULT '{}',
+                occupancy_status TEXT NOT NULL DEFAULT 'stopped',
+                occupancy_pid INTEGER,
+                occupancy_deployed_hash TEXT NOT NULL DEFAULT '',
+                occupancy_error TEXT NOT NULL DEFAULT '',
+                idle_since REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                command TEXT NOT NULL,
+                assign_mode TEXT NOT NULL DEFAULT 'auto',
+                server_id INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+                assigned_server_id INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+                gpu_count INTEGER NOT NULL DEFAULT 1,
+                min_gpu_mem_mb INTEGER NOT NULL DEFAULT 0,
+                gpu_indices TEXT NOT NULL DEFAULT '',
+                allocated_gpus TEXT NOT NULL DEFAULT '',
+                cpu_cores INTEGER NOT NULL DEFAULT 1,
+                estimated_duration_minutes INTEGER NOT NULL DEFAULT 60,
+                priority INTEGER NOT NULL DEFAULT 5,
+                env_vars_json TEXT NOT NULL DEFAULT '{}',
+                upload_filename TEXT NOT NULL DEFAULT '',
+                upload_path TEXT NOT NULL DEFAULT '',
+                remote_dir TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                pid INTEGER,
+                pgid INTEGER,
+                exit_code INTEGER,
+                resource_usage_json TEXT NOT NULL DEFAULT '{}',
+                error_message TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                created_by_username TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                started_at REAL,
+                finished_at REAL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS metric_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                ts REAL NOT NULL,
+                cpu_percent REAL NOT NULL DEFAULT 0,
+                mem_percent REAL NOT NULL DEFAULT 0,
+                gpu_util_avg REAL NOT NULL DEFAULT 0,
+                gpu_mem_percent REAL NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_metric_history_server_ts
+                ON metric_history(server_id, ts);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS proxies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                url TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            """
+        )
+
+        # Safe migrations for pre-existing databases
+        _ensure_column(conn, "servers", "release_at", "REAL")
+        _ensure_column(conn, "servers", "release_buffer_minutes", "INTEGER NOT NULL DEFAULT 10")
+        _ensure_column(conn, "servers", "env_status", "TEXT NOT NULL DEFAULT 'pending'")
+        _ensure_column(conn, "servers", "env_message", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "ssh_fingerprint", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "servers", "use_proxy", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "servers", "proxy_url", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "proxy_id", "INTEGER REFERENCES proxies(id) ON DELETE SET NULL")
+        _ensure_column(conn, "proxies", "username", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "proxies", "password_enc", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "tasks", "estimated_duration_minutes", "INTEGER NOT NULL DEFAULT 60")
+        _ensure_column(conn, "tasks", "created_by_user_id", "INTEGER")
+        _ensure_column(conn, "tasks", "created_by_username", "TEXT NOT NULL DEFAULT ''")
+
+        # Recover any servers left in 'checking' state across server restarts
+        conn.execute("UPDATE servers SET env_status = 'pending' WHERE env_status = 'checking'")
+
+        # Seed default admin if no users exist yet
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+        if cnt == 0:
+            admin_user = os.environ.get("CLUSTERPILOT_ADMIN_USER", "admin").strip() or "admin"
+            admin_pw = os.environ.get("CLUSTERPILOT_ADMIN_PASSWORD", "admin123").strip() or "admin123"
+            conn.execute(
+                """
+                INSERT INTO users (username, display_name, password_hash, role, is_active, created_at)
+                VALUES (?, ?, ?, 'admin', 1, ?)
+                """,
+                (admin_user, "系统管理员", hash_password(admin_pw), _now()),
+            )
+
+
+def _loads(raw: Optional[str], default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _user_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "display_name": row["display_name"] or row["username"],
+        "role": row["role"],
+        "is_active": bool(row["is_active"]),
+        "created_at": row["created_at"],
+        "last_login_at": row["last_login_at"],
+    }
+
+
+def _server_row_to_dict(
+    row: sqlite3.Row,
+    include_password: bool = False,
+    proxies_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    occ_cfg = OccupancyConfig(**_loads(row["occupancy_config_json"], {})).model_dump()
+    release_at = row["release_at"]
+    now = _now()
+    remaining_seconds: Optional[int] = None
+    is_expired = False
+    if release_at is not None:
+        rem = int(float(release_at) - now)
+        remaining_seconds = max(0, rem)
+        is_expired = rem <= 0
+
+    keys = row.keys()
+    proxy_id = row["proxy_id"] if "proxy_id" in keys else None
+    proxy_name = ""
+    proxy_url = row["proxy_url"] if "proxy_url" in keys else ""
+    proxy_username = ""
+    proxy_password = ""
+    use_proxy = bool(row["use_proxy"]) if "use_proxy" in keys else False
+    if proxy_id is not None and proxies_by_id and int(proxy_id) in proxies_by_id:
+        p = proxies_by_id[int(proxy_id)]
+        proxy_name = p["name"]
+        proxy_url = p["url"]
+        proxy_username = p.get("username") or ""
+        if include_password and p.get("password_enc"):
+            proxy_password = decrypt_secret(p["password_enc"])
+        use_proxy = True
+
+    data: Dict[str, Any] = {
+        "id": row["id"],
+        "name": row["name"],
+        "host": row["host"],
+        "port": row["port"],
+        "username": row["username"],
+        "work_dir": row["work_dir"],
+        "max_concurrent_tasks": row["max_concurrent_tasks"],
+        "release_at": release_at,
+        "release_buffer_minutes": row["release_buffer_minutes"],
+        "remaining_seconds": remaining_seconds,
+        "is_expired": is_expired,
+        "tags": _loads(row["tags_json"], []),
+        "notes": row["notes"],
+        "status": row["status"],
+        "last_metrics": _loads(row["last_metrics_json"], {}),
+        "last_heartbeat": row["last_heartbeat"],
+        "last_error": row["last_error"],
+        "occupancy_config": occ_cfg,
+        "occupancy_status": row["occupancy_status"],
+        "occupancy_pid": row["occupancy_pid"],
+        "occupancy_deployed_hash": row["occupancy_deployed_hash"],
+        "occupancy_error": row["occupancy_error"],
+        "env_status": row["env_status"] if "env_status" in keys else "pending",
+        "env_message": row["env_message"] if "env_message" in keys else "",
+        "ssh_fingerprint": row["ssh_fingerprint"] if "ssh_fingerprint" in keys else "",
+        "sort_order": row["sort_order"] if "sort_order" in keys else 0,
+        "proxy_id": proxy_id,
+        "proxy_name": proxy_name,
+        "use_proxy": use_proxy,
+        "proxy_url": proxy_url,
+        "proxy_username": proxy_username,
+        "idle_since": row["idle_since"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if include_password:
+        data["password"] = decrypt_secret(row["password_enc"])
+        data["proxy_password"] = proxy_password
+    return data
+
+
+def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "command": row["command"],
+        "assign_mode": row["assign_mode"],
+        "server_id": row["server_id"],
+        "assigned_server_id": row["assigned_server_id"],
+        "gpu_count": row["gpu_count"],
+        "min_gpu_mem_mb": row["min_gpu_mem_mb"],
+        "gpu_indices": row["gpu_indices"],
+        "allocated_gpus": row["allocated_gpus"],
+        "cpu_cores": row["cpu_cores"],
+        "estimated_duration_minutes": row["estimated_duration_minutes"],
+        "priority": row["priority"],
+        "env_vars": _loads(row["env_vars_json"], {}),
+        "upload_filename": row["upload_filename"],
+        "upload_path": row["upload_path"],
+        "remote_dir": row["remote_dir"],
+        "status": row["status"],
+        "pid": row["pid"],
+        "pgid": row["pgid"],
+        "exit_code": row["exit_code"],
+        "resource_usage": _loads(row["resource_usage_json"], {}),
+        "error_message": row["error_message"],
+        "notes": row["notes"],
+        "created_by_user_id": row["created_by_user_id"],
+        "created_by_username": row["created_by_username"],
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+# ---------------- Users & Sessions ----------------
+
+def create_user(username: str, password: str, display_name: str = "", role: str = "member") -> Dict[str, Any]:
+    now = _now()
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO users (username, display_name, password_hash, role, is_active, created_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            """,
+            (username, display_name or username, hash_password(password), role, now),
+        )
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _user_row_to_dict(row)
+
+
+def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE LOWER(username) = LOWER(?)",
+            (username,),
+        ).fetchone()
+        if not row or not row["is_active"]:
+            return None
+        if not verify_password(password, row["password_hash"]):
+            return None
+        conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (_now(), row["id"]))
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+        return _user_row_to_dict(row)
+
+
+def list_users() -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+        return [_user_row_to_dict(r) for r in rows]
+
+
+def get_user(user_id: int) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _user_row_to_dict(row) if row else None
+
+
+def update_user(user_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields: List[str] = []
+    values: List[Any] = []
+    if "display_name" in updates and updates["display_name"] is not None:
+        fields.append("display_name = ?")
+        values.append(updates["display_name"])
+    if "role" in updates and updates["role"] is not None:
+        fields.append("role = ?")
+        values.append(updates["role"])
+    if "is_active" in updates and updates["is_active"] is not None:
+        fields.append("is_active = ?")
+        values.append(1 if updates["is_active"] else 0)
+    if "password" in updates and updates["password"]:
+        fields.append("password_hash = ?")
+        values.append(hash_password(updates["password"]))
+    if not fields:
+        return get_user(user_id)
+    values.append(user_id)
+    with db_session() as conn:
+        conn.execute(f"UPDATE users SET {', '.join(fields)} WHERE id = ?", values)
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _user_row_to_dict(row) if row else None
+
+
+def change_user_password(user_id: int, old_password: str, new_password: str) -> Tuple[bool, str]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            return False, "用户不存在"
+        if not verify_password(old_password, row["password_hash"]):
+            return False, "原密码不正确"
+        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_password), user_id))
+        return True, "密码已更新"
+
+
+def delete_user(user_id: int) -> bool:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        return cur.rowcount > 0
+
+
+def create_session(user_id: int, ttl_days: int = 14) -> str:
+    raw_token = f"cp_sess_{secrets.token_urlsafe(32)}"
+    now = _now()
+    expires = now + ttl_days * 86400
+    with db_session() as conn:
+        conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+        conn.execute(
+            "INSERT INTO sessions (user_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (user_id, hash_token(raw_token), now, expires),
+        )
+    return raw_token
+
+
+def get_user_by_session_token(raw_token: str) -> Optional[Dict[str, Any]]:
+    if not raw_token:
+        return None
+    now = _now()
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT u.* FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1
+            """,
+            (hash_token(raw_token), now),
+        ).fetchone()
+        return _user_row_to_dict(row) if row else None
+
+
+def revoke_session(raw_token: str) -> None:
+    if not raw_token:
+        return
+    with db_session() as conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(raw_token),))
+
+
+# ---------------- Personal MCP Keys ----------------
+
+def create_mcp_key(user_id: int, name: str, expires_in_days: Optional[int] = None) -> Dict[str, Any]:
+    raw_key = f"cp_mcp_{secrets.token_urlsafe(28)}"
+    prefix = raw_key[:14] + "..."
+    now = _now()
+    expires_at = (now + expires_in_days * 86400) if expires_in_days else None
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO mcp_keys (user_id, name, key_prefix, key_hash, is_active, created_at, expires_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (user_id, name, prefix, hash_token(raw_key), now, expires_at),
+        )
+        row = conn.execute("SELECT * FROM mcp_keys WHERE id = ?", (cur.lastrowid,)).fetchone()
+        result = dict(row)
+        result.pop("key_hash", None)
+        result["is_active"] = bool(result["is_active"])
+        result["key"] = raw_key  # Plaintext shown only once on creation
+        return result
+
+
+def list_mcp_keys(user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        if user_id is not None:
+            rows = conn.execute(
+                """
+                SELECT k.id, k.user_id, u.username, k.name, k.key_prefix, k.is_active,
+                       k.created_at, k.last_used_at, k.expires_at
+                FROM mcp_keys k
+                JOIN users u ON u.id = k.user_id
+                WHERE k.user_id = ?
+                ORDER BY k.id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT k.id, k.user_id, u.username, k.name, k.key_prefix, k.is_active,
+                       k.created_at, k.last_used_at, k.expires_at
+                FROM mcp_keys k
+                JOIN users u ON u.id = k.user_id
+                ORDER BY k.id DESC
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["is_active"] = bool(d["is_active"])
+            out.append(d)
+        return out
+
+
+def delete_mcp_key(key_id: int, user_id: Optional[int] = None) -> bool:
+    with db_session() as conn:
+        if user_id is not None:
+            cur = conn.execute("DELETE FROM mcp_keys WHERE id = ? AND user_id = ?", (key_id, user_id))
+        else:
+            cur = conn.execute("DELETE FROM mcp_keys WHERE id = ?", (key_id,))
+        return cur.rowcount > 0
+
+
+def resolve_mcp_key(raw_key: str) -> Optional[Dict[str, Any]]:
+    """Validate an MCP key and return {user, key_id, key_name}."""
+    if not raw_key:
+        return None
+    now = _now()
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT k.id AS key_id, k.name AS key_name, k.expires_at, k.is_active AS key_active,
+                   u.id, u.username, u.display_name, u.role, u.is_active, u.created_at, u.last_login_at
+            FROM mcp_keys k
+            JOIN users u ON u.id = k.user_id
+            WHERE k.key_hash = ?
+            """,
+            (hash_token(raw_key),),
+        ).fetchone()
+        if not row or not row["key_active"] or not row["is_active"]:
+            return None
+        if row["expires_at"] is not None and float(row["expires_at"]) < now:
+            return None
+        conn.execute("UPDATE mcp_keys SET last_used_at = ? WHERE id = ?", (now, row["key_id"]))
+        return {
+            "key_id": row["key_id"],
+            "key_name": row["key_name"],
+            "user": {
+                "id": row["id"],
+                "username": row["username"],
+                "display_name": row["display_name"] or row["username"],
+                "role": row["role"],
+                "is_active": bool(row["is_active"]),
+            },
+        }
+
+
+# ---------------- Audit Logs ----------------
+
+def record_audit_log(
+    action: str,
+    username: str = "system",
+    user_id: Optional[int] = None,
+    source: str = "web",
+    mcp_key_name: str = "",
+    target_type: str = "",
+    target_id: Any = "",
+    target_name: str = "",
+    detail: str = "",
+    ip_address: str = "",
+) -> Dict[str, Any]:
+    now = _now()
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO audit_logs (
+                ts, user_id, username, source, mcp_key_name,
+                action, target_type, target_id, target_name, detail, ip_address
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now,
+                user_id,
+                username or "system",
+                source,
+                mcp_key_name or "",
+                action,
+                target_type,
+                str(target_id) if target_id is not None else "",
+                target_name or "",
+                detail or "",
+                ip_address or "",
+            ),
+        )
+        row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+def list_audit_logs(
+    username: Optional[str] = None,
+    source: Optional[str] = None,
+    action: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    if username:
+        clauses.append("username LIKE ?")
+        params.append(f"%{username}%")
+    if source:
+        clauses.append("source = ?")
+        params.append(source)
+    if action:
+        clauses.append("action LIKE ?")
+        params.append(f"%{action}%")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit), 1000)))
+    params.append(max(0, int(offset)))
+    with db_session() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM audit_logs {where} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---------------- Settings ----------------
+
+def get_default_occupancy_config() -> Dict[str, Any]:
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT value_json FROM settings WHERE key = 'default_occupancy_config'"
+        ).fetchone()
+        if not row:
+            return OccupancyConfig().model_dump()
+        return OccupancyConfig(**_loads(row["value_json"], {})).model_dump()
+
+
+def set_default_occupancy_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    validated = OccupancyConfig(**cfg).model_dump()
+    with db_session() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('default_occupancy_config', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            (json.dumps(validated),),
+        )
+    return validated
+
+
+# ---------------- Network Proxies ----------------
+
+def _proxy_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    pw_enc = row["password_enc"] if "password_enc" in keys else ""
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "url": row["url"],
+        "username": row["username"] if "username" in keys else "",
+        "has_password": bool(pw_enc),
+        "notes": row["notes"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _proxies_map_conn(conn: sqlite3.Connection) -> Dict[int, Dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM proxies ORDER BY id ASC").fetchall()
+    return {int(r["id"]): dict(r) for r in rows}
+
+
+def list_proxies() -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM proxies ORDER BY id ASC").fetchall()
+        return [_proxy_row_to_dict(r) for r in rows]
+
+
+def get_proxy(proxy_id: int) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM proxies WHERE id = ?", (proxy_id,)).fetchone()
+        return _proxy_row_to_dict(row) if row else None
+
+
+def create_proxy(data: Dict[str, Any]) -> Dict[str, Any]:
+    now = _now()
+    pw = data.get("password") or ""
+    pw_enc = encrypt_secret(pw) if pw else ""
+    with db_session() as conn:
+        cur = conn.execute(
+            "INSERT INTO proxies (name, url, username, password_enc, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                data["name"].strip(),
+                data["url"].strip(),
+                (data.get("username") or "").strip(),
+                pw_enc,
+                (data.get("notes") or "").strip(),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute("SELECT * FROM proxies WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _proxy_row_to_dict(row)
+
+
+def update_proxy(proxy_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields: List[str] = []
+    values: List[Any] = []
+    for col in ("name", "url", "notes"):
+        if col in updates and updates[col] is not None:
+            fields.append(f"{col} = ?")
+            values.append(str(updates[col]).strip())
+    if updates.get("clear_auth"):
+        fields.append("username = ''")
+        fields.append("password_enc = ''")
+    else:
+        if "username" in updates and updates["username"] is not None:
+            fields.append("username = ?")
+            values.append(str(updates["username"]).strip())
+        if "password" in updates and updates["password"]:
+            fields.append("password_enc = ?")
+            values.append(encrypt_secret(str(updates["password"])))
+    if not fields:
+        return get_proxy(proxy_id)
+    fields.append("updated_at = ?")
+    values.append(_now())
+    values.append(proxy_id)
+    with db_session() as conn:
+        conn.execute(f"UPDATE proxies SET {', '.join(fields)} WHERE id = ?", values)
+        row = conn.execute("SELECT * FROM proxies WHERE id = ?", (proxy_id,)).fetchone()
+        return _proxy_row_to_dict(row) if row else None
+
+
+def delete_proxy(proxy_id: int) -> bool:
+    with db_session() as conn:
+        conn.execute("UPDATE servers SET proxy_id = NULL, use_proxy = 0 WHERE proxy_id = ?", (proxy_id,))
+        cur = conn.execute("DELETE FROM proxies WHERE id = ?", (proxy_id,))
+        return cur.rowcount > 0
+
+
+# ---------------- Servers ----------------
+
+def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
+    now = _now()
+    occ_cfg = data.get("occupancy_config")
+    if occ_cfg is None:
+        occ_cfg = get_default_occupancy_config()
+    else:
+        occ_cfg = OccupancyConfig(**occ_cfg).model_dump()
+
+    proxy_id = data.get("proxy_id")
+    use_proxy = bool(data.get("use_proxy")) or (proxy_id is not None)
+
+    with db_session() as conn:
+        max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM servers").fetchone()["m"]
+        cur = conn.execute(
+            """
+            INSERT INTO servers (
+                name, host, port, username, password_enc, work_dir,
+                max_concurrent_tasks, release_at, release_buffer_minutes,
+                tags_json, notes, occupancy_config_json, sort_order,
+                proxy_id, use_proxy, proxy_url,
+                idle_since, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                data["name"],
+                data["host"],
+                int(data.get("port", 22)),
+                data["username"],
+                encrypt_secret(data["password"]),
+                data.get("work_dir", "~/clusterpilot_tasks"),
+                int(data.get("max_concurrent_tasks", 2)),
+                data.get("release_at"),
+                int(data.get("release_buffer_minutes", 10)),
+                json.dumps(data.get("tags", [])),
+                data.get("notes", ""),
+                json.dumps(occ_cfg),
+                int(max_ord) + 1,
+                int(proxy_id) if proxy_id is not None else None,
+                1 if use_proxy else 0,
+                (data.get("proxy_url") or "").strip(),
+                now,
+                now,
+                now,
+            ),
+        )
+        server_id = cur.lastrowid
+        pmap = _proxies_map_conn(conn)
+        row = conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
+        return _server_row_to_dict(row, proxies_by_id=pmap)
+
+
+def list_servers(include_password: bool = False) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        pmap = _proxies_map_conn(conn)
+        rows = conn.execute("SELECT * FROM servers ORDER BY sort_order ASC, id ASC").fetchall()
+        return [_server_row_to_dict(r, include_password=include_password, proxies_by_id=pmap) for r in rows]
+
+
+def reorder_servers(server_ids: List[int]) -> List[Dict[str, Any]]:
+    now = _now()
+    with db_session() as conn:
+        for idx, sid in enumerate(server_ids):
+            conn.execute(
+                "UPDATE servers SET sort_order = ?, updated_at = ? WHERE id = ?",
+                (idx, now, int(sid)),
+            )
+        pmap = _proxies_map_conn(conn)
+        rows = conn.execute("SELECT * FROM servers ORDER BY sort_order ASC, id ASC").fetchall()
+        return [_server_row_to_dict(r, proxies_by_id=pmap) for r in rows]
+
+
+def get_server(server_id: int, include_password: bool = False) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
+        if not row:
+            return None
+        pmap = _proxies_map_conn(conn)
+        return _server_row_to_dict(row, include_password=include_password, proxies_by_id=pmap)
+
+
+def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields: List[str] = []
+    values: List[Any] = []
+    mapping = {
+        "name": "name",
+        "host": "host",
+        "port": "port",
+        "username": "username",
+        "work_dir": "work_dir",
+        "max_concurrent_tasks": "max_concurrent_tasks",
+        "release_buffer_minutes": "release_buffer_minutes",
+        "notes": "notes",
+        "status": "status",
+        "last_heartbeat": "last_heartbeat",
+        "last_error": "last_error",
+        "occupancy_status": "occupancy_status",
+        "occupancy_pid": "occupancy_pid",
+        "occupancy_deployed_hash": "occupancy_deployed_hash",
+        "occupancy_error": "occupancy_error",
+        "env_status": "env_status",
+        "env_message": "env_message",
+        "ssh_fingerprint": "ssh_fingerprint",
+        "proxy_url": "proxy_url",
+        "idle_since": "idle_since",
+    }
+    for k, col in mapping.items():
+        if k in updates:
+            fields.append(f"{col} = ?")
+            values.append(updates[k])
+
+    if updates.get("clear_proxy"):
+        fields.append("proxy_id = NULL")
+        fields.append("use_proxy = 0")
+        fields.append("proxy_url = ''")
+    elif "proxy_id" in updates and updates["proxy_id"] is not None:
+        fields.append("proxy_id = ?")
+        values.append(int(updates["proxy_id"]))
+        fields.append("use_proxy = 1")
+    elif "use_proxy" in updates and updates["use_proxy"] is not None:
+        fields.append("use_proxy = ?")
+        values.append(1 if updates["use_proxy"] else 0)
+
+    if updates.get("clear_release_at"):
+        fields.append("release_at = NULL")
+    elif "release_at" in updates:
+        fields.append("release_at = ?")
+        values.append(updates["release_at"])
+
+    if "password" in updates and updates["password"]:
+        fields.append("password_enc = ?")
+        values.append(encrypt_secret(updates["password"]))
+    if "tags" in updates and updates["tags"] is not None:
+        fields.append("tags_json = ?")
+        values.append(json.dumps(updates["tags"]))
+    if "last_metrics" in updates and updates["last_metrics"] is not None:
+        fields.append("last_metrics_json = ?")
+        values.append(json.dumps(updates["last_metrics"]))
+    if "occupancy_config" in updates and updates["occupancy_config"] is not None:
+        occ = OccupancyConfig(**updates["occupancy_config"]).model_dump()
+        fields.append("occupancy_config_json = ?")
+        values.append(json.dumps(occ))
+
+    if not fields:
+        return get_server(server_id)
+
+    fields.append("updated_at = ?")
+    values.append(_now())
+    values.append(server_id)
+
+    with db_session() as conn:
+        conn.execute(f"UPDATE servers SET {', '.join(fields)} WHERE id = ?", values)
+        pmap = _proxies_map_conn(conn)
+        row = conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
+        return _server_row_to_dict(row, proxies_by_id=pmap) if row else None
+
+
+def delete_server(server_id: int) -> bool:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM servers WHERE id = ?", (server_id,))
+        return cur.rowcount > 0
+
+
+# ---------------- Metric History ----------------
+
+def record_metric_history(
+    server_id: int,
+    cpu_percent: float,
+    mem_percent: float,
+    gpu_util_avg: float,
+    gpu_mem_percent: float,
+) -> None:
+    now = _now()
+    cutoff = now - METRICS_RETENTION_HOURS * 3600
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO metric_history (server_id, ts, cpu_percent, mem_percent, gpu_util_avg, gpu_mem_percent)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (server_id, now, cpu_percent, mem_percent, gpu_util_avg, gpu_mem_percent),
+        )
+        conn.execute("DELETE FROM metric_history WHERE ts < ?", (cutoff,))
+
+
+def get_metric_history(server_id: int, limit: int = 60) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT ts, cpu_percent, mem_percent, gpu_util_avg, gpu_mem_percent
+            FROM metric_history
+            WHERE server_id = ?
+            ORDER BY ts DESC
+            LIMIT ?
+            """,
+            (server_id, limit),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+
+# ---------------- Tasks ----------------
+
+def create_task(data: Dict[str, Any]) -> Dict[str, Any]:
+    now = _now()
+    initial_status = "queued" if data.get("auto_start", True) else "pending"
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO tasks (
+                name, command, assign_mode, server_id, assigned_server_id,
+                gpu_count, min_gpu_mem_mb, gpu_indices, cpu_cores,
+                estimated_duration_minutes, priority,
+                env_vars_json, upload_filename, upload_path, status, notes,
+                created_by_user_id, created_by_username,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                data["name"],
+                data["command"],
+                data.get("assign_mode", "auto"),
+                data.get("server_id"),
+                None,
+                int(data.get("gpu_count", 1)),
+                int(data.get("min_gpu_mem_mb", 0)),
+                data.get("gpu_indices", ""),
+                int(data.get("cpu_cores", 1)),
+                int(data.get("estimated_duration_minutes", 60)),
+                int(data.get("priority", 5)),
+                json.dumps(data.get("env_vars", {})),
+                data.get("upload_filename", ""),
+                data.get("upload_path", ""),
+                initial_status,
+                data.get("notes", ""),
+                data.get("created_by_user_id"),
+                data.get("created_by_username", ""),
+                now,
+                now,
+            ),
+        )
+        task_id = cur.lastrowid
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_row_to_dict(row)
+
+
+def list_tasks(
+    status: Optional[str] = None,
+    server_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if server_id is not None:
+        clauses.append("(assigned_server_id = ? OR server_id = ?)")
+        params.extend([server_id, server_id])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    with db_session() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM tasks {where} ORDER BY priority DESC, id DESC",
+            params,
+        ).fetchall()
+        return [_task_row_to_dict(r) for r in rows]
+
+
+def get_task(task_id: int) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_row_to_dict(row) if row else None
+
+
+def update_task(task_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields: List[str] = []
+    values: List[Any] = []
+    direct = [
+        "name",
+        "command",
+        "assign_mode",
+        "server_id",
+        "assigned_server_id",
+        "gpu_count",
+        "min_gpu_mem_mb",
+        "gpu_indices",
+        "allocated_gpus",
+        "cpu_cores",
+        "estimated_duration_minutes",
+        "priority",
+        "upload_filename",
+        "upload_path",
+        "remote_dir",
+        "status",
+        "pid",
+        "pgid",
+        "exit_code",
+        "error_message",
+        "notes",
+        "started_at",
+        "finished_at",
+    ]
+    for col in direct:
+        if col in updates:
+            fields.append(f"{col} = ?")
+            values.append(updates[col])
+    if "env_vars" in updates and updates["env_vars"] is not None:
+        fields.append("env_vars_json = ?")
+        values.append(json.dumps(updates["env_vars"]))
+    if "resource_usage" in updates and updates["resource_usage"] is not None:
+        fields.append("resource_usage_json = ?")
+        values.append(json.dumps(updates["resource_usage"]))
+
+    if not fields:
+        return get_task(task_id)
+
+    fields.append("updated_at = ?")
+    values.append(_now())
+    values.append(task_id)
+
+    with db_session() as conn:
+        conn.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", values)
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_row_to_dict(row) if row else None
+
+
+def delete_task(task_id: int) -> bool:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        return cur.rowcount > 0
+
+
+def count_active_tasks_on_server(server_id: int) -> int:
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM tasks
+            WHERE assigned_server_id = ?
+              AND status IN ('uploading', 'running', 'paused')
+            """,
+            (server_id,),
+        ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+
+def get_allocated_gpus_on_server(server_id: int) -> List[int]:
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT allocated_gpus FROM tasks
+            WHERE assigned_server_id = ?
+              AND status IN ('uploading', 'running', 'paused')
+              AND allocated_gpus != ''
+            """,
+            (server_id,),
+        ).fetchall()
+    used: List[int] = []
+    for r in rows:
+        for tok in str(r["allocated_gpus"]).split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                used.append(int(tok))
+    return used
+
+
+def get_allocated_cpu_cores_on_server(server_id: int) -> int:
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT COALESCE(SUM(cpu_cores), 0) AS cores FROM tasks
+            WHERE assigned_server_id = ?
+              AND status IN ('uploading', 'running', 'paused')
+            """,
+            (server_id,),
+        ).fetchone()
+        return int(row["cores"]) if row else 0
+
+
+def list_active_tasks_on_server(server_id: int) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE assigned_server_id = ?
+              AND status IN ('uploading', 'running', 'paused')
+            ORDER BY id ASC
+            """,
+            (server_id,),
+        ).fetchall()
+        return [_task_row_to_dict(r) for r in rows]

@@ -1,0 +1,919 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>ClusterPilot - 多服务器训练任务管理控制台</title>
+  <link rel="stylesheet" href="static/styles.css?v=20261209u" />
+  <script>
+    if (!localStorage.getItem("cp_token")) {
+      document.documentElement.classList.add("needs-auth");
+    }
+  </script>
+</head>
+<body>
+  <!-- Auth Overlay (Login Only) -->
+  <div class="auth-overlay" id="authOverlay">
+    <div class="auth-card">
+      <div class="brand" style="border:none;padding:0;margin-bottom:20px;">
+        <div class="brand-icon">CP</div>
+        <div>
+          <div class="brand-title">ClusterPilot</div>
+          <div class="brand-sub">多服务器训练任务管理控制台</div>
+        </div>
+      </div>
+      <form id="loginForm" onsubmit="submitLogin(event)">
+        <div class="form-group">
+          <label>用户名</label>
+          <input type="text" id="loginUser" required autocomplete="username" placeholder="请输入用户名" />
+        </div>
+        <div class="form-group">
+          <label>密码</label>
+          <input type="password" id="loginPass" required autocomplete="current-password" placeholder="请输入密码" />
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;margin-top:10px;">登录控制台</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Mobile Top App Bar (visible <= 860px) -->
+  <header class="mobile-topbar" id="mobileTopbar">
+    <button type="button" class="mobile-menu-btn" onclick="toggleMobileSidebar()" aria-label="打开菜单">
+      <svg viewBox="0 0 24 24"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+    </button>
+    <div class="mobile-brand">
+      <span class="brand-icon mobile-brand-icon">CP</span>
+      <span class="mobile-page-title" id="mobilePageTitle">集群总览</span>
+    </div>
+    <div class="mobile-topbar-right">
+      <button type="button" class="btn btn-xs btn-primary" id="mobileSshBtn" style="display:none;" onclick="showWebSshModal()">终端 (0)</button>
+      <span class="ws-dot" id="mobileWsDot" title="连接状态"></span>
+    </div>
+  </header>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" onclick="closeMobileSidebar()"></div>
+
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-icon">CP</div>
+      <div class="brand-text">
+        <div class="brand-title">ClusterPilot</div>
+        <div class="brand-sub">多机训练任务控制台</div>
+      </div>
+      <button type="button" class="modal-close mobile-drawer-close" onclick="closeMobileSidebar()" aria-label="关闭菜单">&times;</button>
+    </div>
+    <nav class="nav">
+      <button class="nav-btn active" data-view="dashboard">
+        <svg class="nav-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+        <span class="nav-label">集群总览</span>
+      </button>
+      <button class="nav-btn" data-view="servers">
+        <svg class="nav-icon" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+        <span class="nav-label">客机管理</span>
+      </button>
+      <button class="nav-btn" data-view="tasks">
+        <svg class="nav-icon" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+        <span class="nav-label">训练任务</span>
+      </button>
+      <button class="nav-btn" data-view="occupancy">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span class="nav-label">空闲占用</span>
+      </button>
+      <button class="nav-btn" data-view="mcp">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+        <span class="nav-label">MCP 与密钥</span>
+      </button>
+      <button class="nav-btn" data-view="audit">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+        <span class="nav-label">操作日志</span>
+      </button>
+      <button class="nav-btn" data-view="users" id="navUsersBtn" style="display:none;">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span class="nav-label">用户管理</span>
+      </button>
+    </nav>
+    <div class="sidebar-footer">
+      <button class="btn btn-sm btn-primary" id="activeSshBtn" style="display:none;width:100%;justify-content:center;margin-bottom:4px;" onclick="showWebSshModal()">活跃终端 (0)</button>
+      <div class="user-box" id="userBox">
+        <div class="user-box-head">
+          <div class="user-avatar" id="curUserAvatar">U</div>
+          <div class="user-meta">
+            <div class="user-name" id="curUserName">-</div>
+            <span class="user-role" id="curUserRole">member</span>
+          </div>
+        </div>
+        <div class="user-box-actions">
+          <button class="btn btn-xs user-act-btn" onclick="openModal('passwordModal')">改密</button>
+          <button class="btn btn-xs btn-danger user-act-btn" onclick="doLogout()">退出</button>
+        </div>
+      </div>
+      <div class="ws-status">
+        <span class="ws-dot" id="wsDot"></span>
+        <span id="wsText">连接中...</span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- Disconnected / Reconnecting Overlay (covers right-hand workspace so stale metrics never mislead) -->
+    <div class="disconnect-overlay" id="disconnectOverlay">
+      <div class="disconnect-card">
+        <div class="disconnect-spinner"></div>
+        <div class="disconnect-title">与服务器连接已断开</div>
+        <div class="disconnect-sub">正在尝试重新连接，恢复后将自动刷新实时数据...</div>
+        <button type="button" class="btn btn-sm btn-primary" onclick="connectWebSocket()">立即重连</button>
+      </div>
+    </div>
+
+    <!-- 1. Dashboard -->
+    <section id="view-dashboard" class="view active">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">集群总览</h1>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-primary" onclick="openTaskModal()">+ 新建训练任务</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid" id="kpiGrid"></div>
+
+      <div id="dashboardActiveTasksWrap" style="display:none;margin-bottom:22px;">
+        <div class="card-header">
+          <div class="card-title">
+            运行中的任务
+            <span class="dash-task-counts" id="dashboardActiveTasksCount"></span>
+          </div>
+          <button type="button" class="btn btn-xs" onclick="switchView('tasks')">全部任务</button>
+        </div>
+        <div class="dash-task-grid" id="dashboardActiveTasks"></div>
+      </div>
+
+      <div class="card-header">
+        <div class="card-title">客机实时状态</div>
+      </div>
+      <div class="server-grid" id="dashboardServers"></div>
+    </section>
+
+    <!-- 2. Servers -->
+    <section id="view-servers" class="view">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">客机管理</h1>
+        </div>
+        <div class="header-actions">
+          <button class="btn" onclick="openProxyModal()">代理管理</button>
+          <button class="btn btn-primary" onclick="openServerModal()">+ 添加客机</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>名称 / 地址</th>
+                <th>状态</th>
+                <th>环境</th>
+                <th>到期释放时间</th>
+                <th>GPU</th>
+                <th>当前任务</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="serversTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Tasks -->
+    <section id="view-tasks" class="view">
+      <div class="page-header">
+        <div class="title-with-info">
+          <h1 class="page-title">训练任务管理</h1>
+          <button type="button" class="info-icon-btn" onclick="openModal('schedulerInfoModal')" title="查看多客机智能调度与分配原理" aria-label="调度原理">i</button>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-primary" onclick="openTaskModal()">+ 上传 / 新建任务</button>
+        </div>
+      </div>
+
+      <div class="filter-bar" id="taskFilterBar">
+        <button class="chip active" data-status="">全部</button>
+        <button class="chip" data-status="running">运行中</button>
+        <button class="chip" data-status="queued">排队中</button>
+        <button class="chip" data-status="paused">已暂停</button>
+        <button class="chip" data-status="completed">已完成</button>
+        <button class="chip" data-status="failed">失败</button>
+        <button class="chip" data-status="stopped">已停止</button>
+      </div>
+
+      <div class="card tasks-card">
+        <div class="tasks-table-wrap" id="tasksScrollBox">
+          <table>
+            <thead>
+              <tr>
+                <th>任务</th>
+                <th>状态</th>
+                <th>分配 / 客机</th>
+                <th>资源 / 预计耗时</th>
+                <th>实时消耗 / 进度</th>
+                <th>提交人</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tasksTableBody"></tbody>
+          </table>
+          <div id="tasksLazyFooter" class="lazy-footer"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Occupancy -->
+    <section id="view-occupancy" class="view">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">空闲资源占用管理</h1>
+        </div>
+      </div>
+
+      <div class="card collapse-card" id="globalOccCard">
+        <div class="collapse-header" onclick="toggleGlobalOccPanel()">
+          <div class="collapse-title-wrap">
+            <svg class="collapse-chevron" id="globalOccChevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            <div class="card-title">全局默认占用参数</div>
+            <span class="collapse-hint" id="globalOccHint">点击展开</span>
+          </div>
+          <button class="btn btn-primary btn-sm" id="globalOccSaveBtn" style="display:none;" onclick="event.stopPropagation(); saveGlobalOccupancy()">保存全局默认</button>
+        </div>
+        <div class="collapse-body" id="globalOccBody" style="display:none;">
+          <div id="globalOccupancyForm"></div>
+        </div>
+      </div>
+
+      <div class="card-header">
+        <div class="card-title">各客机独立占用配置与控制</div>
+      </div>
+      <div class="occ-grid" id="occupancyServersGrid"></div>
+    </section>
+
+    <!-- 5. MCP & Personal Keys -->
+    <section id="view-mcp" class="view">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">MCP 服务与个人密钥</h1>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">我的 MCP Key</div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input type="text" id="newMcpKeyName" placeholder="密钥名称，如 Cursor-Mac" style="width:190px;" />
+            <input type="number" id="newMcpKeyDays" placeholder="有效天数(留空永久)" min="1" max="3650" style="width:155px;" />
+            <button class="btn btn-primary btn-sm" onclick="createMcpKey()">+ 生成个人 Key</button>
+          </div>
+        </div>
+        <div id="newKeyReveal" class="key-reveal" style="display:none;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>前缀</th>
+                <th>创建时间</th>
+                <th>最近使用</th>
+                <th>过期时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="mcpKeysBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">AI 工具接入配置</div>
+        </div>
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Streamable HTTP 端点（推荐）</label>
+            <input type="text" id="mcpHttpUrl" readonly class="mono" />
+          </div>
+          <div class="form-group">
+            <label>Legacy SSE 端点</label>
+            <input type="text" id="mcpSseUrl" readonly class="mono" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Cursor / Antigravity / MCP 客户端配置示例（Streamable HTTP + 个人 Key）</label>
+          <pre class="code-block" id="mcpHttpConfig"></pre>
+        </div>
+        <div class="form-group">
+          <label>Claude Desktop / 本地客户端配置示例（Stdio 模式 + 个人 Key）</label>
+          <pre class="code-block" id="mcpStdioConfig"></pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">已暴露的 MCP 工具列表</div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>工具名称</th>
+                <th>功能描述</th>
+              </tr>
+            </thead>
+            <tbody id="mcpToolsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. Audit Logs -->
+    <section id="view-audit" class="view">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">操作审计日志</h1>
+        </div>
+        <div class="header-actions">
+          <input type="text" id="auditFilterUser" placeholder="按用户名筛选" style="width:140px;" oninput="loadAuditLogs()" />
+          <select id="auditFilterSource" style="width:120px;" onchange="loadAuditLogs()">
+            <option value="">全部来源</option>
+            <option value="web">Web 控制台</option>
+            <option value="mcp">MCP 调用</option>
+            <option value="system">系统</option>
+          </select>
+          <input type="text" id="auditFilterAction" placeholder="动作关键词" style="width:140px;" oninput="loadAuditLogs()" />
+        </div>
+      </div>
+
+      <div class="card audit-card">
+        <div class="audit-table-wrap" id="auditScrollBox">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>操作人</th>
+                <th>来源 / MCP Key</th>
+                <th>动作</th>
+                <th>目标</th>
+                <th>详情</th>
+                <th>IP</th>
+              </tr>
+            </thead>
+            <tbody id="auditTableBody"></tbody>
+          </table>
+          <div class="lazy-footer" id="auditLazyFooter"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Users (Admin) -->
+    <section id="view-users" class="view">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">用户管理（管理员）</h1>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-primary" onclick="openModal('userModal')">+ 新增用户</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID / 用户名</th>
+                <th>显示名称</th>
+                <th>角色</th>
+                <th>状态</th>
+                <th>最近登录</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="usersTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Mobile Bottom Navigation Bar (visible <= 860px) -->
+  <nav class="mobile-bottom-nav" id="mobileBottomNav">
+    <button type="button" class="mb-nav-btn active" data-view="dashboard" onclick="switchView('dashboard')">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+      <span>总览</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-view="servers" onclick="switchView('servers')">
+      <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+      <span>客机</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-view="tasks" onclick="switchView('tasks')">
+      <svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+      <span>任务</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-view="occupancy" onclick="switchView('occupancy')">
+      <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      <span>占用</span>
+    </button>
+    <button type="button" class="mb-nav-btn" data-more="1" onclick="toggleMobileSidebar()">
+      <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
+      <span>更多</span>
+    </button>
+  </nav>
+
+  <!-- Modal: Server Detail -->
+  <div class="modal-backdrop" id="serverDetailModal">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title" id="detailModalTitle">客机详情</div>
+          <div id="detailModalSub" class="mono" style="font-size:12px;color:var(--text-muted);margin-top:2px;"></div>
+        </div>
+        <div class="action-row">
+          <button class="btn btn-sm btn-primary" id="detailSshBtn">打开 SSH 终端</button>
+          <button class="modal-close" onclick="closeServerDetail()" title="关闭">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="detailOfflineNotice" class="offline-panel" style="display:none;margin-bottom:14px;"></div>
+
+        <div id="detailOnlineSection">
+          <div style="font-size:13px;font-weight:600;margin-bottom:10px;">最近资源实时曲线</div>
+          <div class="chart-grid" id="detailCharts"></div>
+
+          <div style="font-size:13px;font-weight:600;margin:14px 0 10px;">GPU 实时状态</div>
+          <div id="detailGpus" style="margin-bottom:18px;"></div>
+
+          <div style="font-size:13px;font-weight:600;margin:14px 0 10px;">本机运行中的训练任务</div>
+          <div class="table-wrap" style="margin-bottom:18px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>任务</th>
+                  <th>状态</th>
+                  <th>GPU</th>
+                  <th>CPU / 内存 / 显存</th>
+                  <th>提交人</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="detailTasksBody"></tbody>
+            </table>
+          </div>
+
+          <div style="font-size:13px;font-weight:600;margin:14px 0 10px;">后台运行进程</div>
+          <div id="detailProcError" style="font-size:12px;color:#f87171;margin-bottom:8px;"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>PID</th>
+                  <th>用户</th>
+                  <th>标识</th>
+                  <th>GPU 算力</th>
+                  <th>GPU 显存</th>
+                  <th>CPU%</th>
+                  <th>内存</th>
+                  <th>时长</th>
+                  <th>命令</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="detailProcessesBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Multi-Tab Persistent Web SSH Terminal -->
+  <div class="modal-backdrop" id="sshModal">
+    <div class="modal modal-xl">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title" id="sshModalTitle">SSH 终端</div>
+          <div id="sshModalStatus" class="mono" style="font-size:12px;color:var(--text-muted);margin-top:2px;">未选择终端</div>
+        </div>
+        <div class="action-row">
+          <button class="btn btn-xs" onclick="sendSshControl('\x03')">Ctrl+C</button>
+          <button class="btn btn-xs" onclick="clearSshScreen()">清屏</button>
+          <button class="modal-close" onclick="hideWebSshModal()" title="最小化窗口（终端保持后台运行）">&times;</button>
+        </div>
+      </div>
+      <div class="ssh-tabs" id="sshTabsBar"></div>
+      <div class="modal-body">
+        <div id="sshTerminal" class="ssh-terminal" tabindex="0"></div>
+        <div class="ssh-input-bar">
+          <input type="text" id="sshCmdInput" class="mono" placeholder="点击上方终端可直接实时按键输入；也可在此输入整行命令回车发送" />
+          <button class="btn btn-primary btn-sm" onclick="sendSshLine()">发送</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Add / Edit Server -->
+  <div class="modal-backdrop" id="serverModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title" id="serverModalTitle">添加客机服务器</div>
+        <div class="action-row">
+          <button type="submit" form="serverForm" class="btn btn-sm btn-primary">保存</button>
+          <button class="modal-close" onclick="closeModal('serverModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <form id="serverForm" onsubmit="submitServerForm(event)">
+        <div class="modal-body">
+          <input type="hidden" id="srvId" />
+          <div class="ssh-quick-parse">
+            <input type="text" id="srvQuickSsh" class="mono" placeholder="快捷粘贴 SSH 命令自动填充，如：ssh user@192.168.1.100 -p 22" oninput="tryParseSshCommand(this.value, false)" onpaste="setTimeout(() => tryParseSshCommand(document.getElementById('srvQuickSsh').value, true), 0)" />
+            <button type="button" class="btn btn-xs btn-primary" onclick="tryParseSshCommand(document.getElementById('srvQuickSsh').value, true)">解析</button>
+          </div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>服务器名称 *</label>
+              <input type="text" id="srvName" required placeholder="例如 gpu-node-01" />
+            </div>
+            <div class="form-group">
+              <label>主机 IP / 域名 *</label>
+              <input type="text" id="srvHost" required placeholder="192.168.1.100" onpaste="handleSshFieldPaste(event)" />
+            </div>
+            <div class="form-group">
+              <label>SSH 端口</label>
+              <input type="number" id="srvPort" value="22" min="1" max="65535" />
+            </div>
+            <div class="form-group">
+              <label>SSH 用户名 *</label>
+              <input type="text" id="srvUser" required placeholder="root" onpaste="handleSshFieldPaste(event)" />
+            </div>
+            <div class="form-group">
+              <label>SSH 密码 <span id="srvPwHint">*</span></label>
+              <input type="password" id="srvPass" placeholder="输入 SSH 登录密码" />
+            </div>
+            <div class="form-group">
+              <label>到期释放时间</label>
+              <input type="datetime-local" id="srvReleaseAt" />
+            </div>
+            <div class="form-group">
+              <label>到期前安全缓冲 (分钟)</label>
+              <input type="number" id="srvReleaseBuffer" value="10" min="0" max="1440" />
+            </div>
+            <div class="form-group">
+              <label>远程工作目录</label>
+              <input type="text" id="srvWorkDir" value="~/clusterpilot_tasks" />
+            </div>
+            <div class="form-group full">
+              <label>网络代理</label>
+              <div class="proxy-select-row">
+                <select id="srvProxyId" style="flex:1;min-width:0;"></select>
+                <button type="button" class="btn btn-sm" onclick="openProxyModal()">管理代理</button>
+              </div>
+            </div>
+            <div class="form-group full">
+              <label>标签</label>
+              <input type="text" id="srvTags" placeholder="A100, 实验室, 8卡" />
+            </div>
+            <div class="form-group full">
+              <label>备注</label>
+              <textarea id="srvNotes" placeholder="可选备注信息"></textarea>
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Create / Edit Task (Redesigned) -->
+  <div class="modal-backdrop" id="taskModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="modal-title" id="taskModalTitle">新建训练任务</div>
+        <div class="action-row">
+          <button type="submit" form="taskForm" class="btn btn-sm btn-primary">提交任务</button>
+          <button class="modal-close" onclick="closeModal('taskModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <form id="taskForm" onsubmit="submitTaskForm(event)">
+        <div class="modal-body">
+          <input type="hidden" id="taskId" />
+          <input type="hidden" id="taskAssignMode" value="auto" />
+
+          <!-- Section 1: Identity, Command & Code Package -->
+          <div class="task-section">
+            <div class="task-section-head">
+              <span class="task-section-title">基础信息与代码包</span>
+            </div>
+            <div class="form-grid" style="grid-template-columns: 1fr 160px;">
+              <div class="form-group">
+                <label>任务名称 *</label>
+                <input type="text" id="taskName" required placeholder="例如 llama3-lora-finetune" />
+              </div>
+              <div class="form-group">
+                <label>优先级 (1~10)</label>
+                <input type="number" id="taskPriority" value="5" min="1" max="10" />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>启动命令 *（支持多行 Shell / 代码命令，可拖动右下角调整高度）</label>
+              <div class="cmd-box cmd-box-multi" id="taskCommandBox">
+                <span class="cmd-prompt">$</span>
+                <div class="cmd-editor-wrap" id="taskCommandWrap">
+                  <pre class="cmd-highlight mono" id="taskCommandHighlight" aria-hidden="true"></pre>
+                  <textarea id="taskCommand" required rows="5" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="python3 train.py --epochs 10 --batch-size 32&#10;# 支持多行命令与反斜杠续行" class="mono cmd-textarea"></textarea>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-bottom:0;">
+              <label>上传脚本 / 代码压缩包（可选，支持拖拽 .py / .sh / .zip / .tar.gz）</label>
+              <input type="file" id="taskFile" style="display:none;" onchange="handleTaskFileSelect()" />
+              <div class="upload-dropzone" id="taskDropzone" onclick="document.getElementById('taskFile').click()">
+                <div class="upload-meta" id="taskFileMeta">未选择文件（仅执行远程命令，或点击/拖拽上传代码包）</div>
+                <div class="action-row">
+                  <button type="button" class="btn btn-xs" id="taskFileClearBtn" style="display:none;" onclick="clearTaskFile(event)">清除</button>
+                  <span class="btn btn-xs btn-primary">选择文件</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 2: Scheduling & Resource Quotas -->
+          <div class="task-section">
+            <div class="task-section-head">
+              <span class="task-section-title">调度策略与资源配额</span>
+            </div>
+            <div class="seg-control">
+              <button type="button" class="seg-btn active" id="segAutoBtn" onclick="setTaskAssignMode('auto')">智能自动调度（按到期时间与负载择优）</button>
+              <button type="button" class="seg-btn" id="segManualBtn" onclick="setTaskAssignMode('manual')">手动指定目标客机</button>
+            </div>
+
+            <div class="form-group" id="taskServerGroup" style="display:none;margin-top:12px;margin-bottom:0;">
+              <label>选择目标客机</label>
+              <select id="taskServerId"></select>
+            </div>
+
+            <div class="quota-grid">
+              <div class="form-group" style="margin-bottom:0;">
+                <label>GPU 数量</label>
+                <div class="input-unit-wrap">
+                  <input type="number" id="taskGpuCount" value="1" min="0" max="32" />
+                  <span class="input-unit">张</span>
+                </div>
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>单卡最低空闲显存</label>
+                <div class="input-unit-wrap">
+                  <input type="number" id="taskMinGpuMem" value="0" min="0" />
+                  <span class="input-unit">MB</span>
+                </div>
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>指定 GPU 卡号</label>
+                <input type="text" id="taskGpuIndices" placeholder="留空自动分配，如 0,1" class="mono" />
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>CPU 核心数</label>
+                <div class="input-unit-wrap">
+                  <input type="number" id="taskCpuCores" value="2" min="0" max="512" />
+                  <span class="input-unit">核</span>
+                </div>
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>预计运行时长（0=不限）</label>
+                <div class="input-unit-wrap">
+                  <input type="number" id="taskEstMin" value="60" min="0" max="525600" />
+                  <span class="input-unit">分钟</span>
+                </div>
+              </div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>备注说明</label>
+                <input type="text" id="taskNotes" placeholder="可选备注" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 3: Environment Variables & Launch Options -->
+          <div class="task-section">
+            <div class="task-section-head">
+              <span class="task-section-title">环境变量</span>
+              <div class="action-row">
+                <button type="button" class="btn btn-xs" id="taskEnvBulkToggle" onclick="toggleTaskEnvBulk()">批量导入 / 粘贴</button>
+                <button type="button" class="btn btn-xs btn-primary" onclick="addTaskEnvRow()">+ 添加变量</button>
+              </div>
+            </div>
+            <div class="env-bulk-box" id="taskEnvBulkBox" style="display:none;">
+              <textarea id="taskEnvBulkInput" class="mono" placeholder="支持直接粘贴 .env（每行 KEY=VALUE 或 export KEY=VALUE）或 JSON 对象，例如：&#10;WANDB_MODE=offline&#10;HF_ENDPOINT=https://hf-mirror.com&#10;CUDA_LAUNCH_BLOCKING=1"></textarea>
+              <div class="env-bulk-actions">
+                <span class="env-bulk-tip">自动识别 .env / export / JSON 格式并忽略注释行</span>
+                <div class="action-row">
+                  <button type="button" class="btn btn-xs" onclick="toggleTaskEnvBulk(false)">取消</button>
+                  <button type="button" class="btn btn-xs" onclick="applyTaskEnvBulk(false)">合并追加</button>
+                  <button type="button" class="btn btn-xs btn-primary" onclick="applyTaskEnvBulk(true)">覆盖填入</button>
+                </div>
+              </div>
+            </div>
+            <div class="kv-list" id="taskEnvKvList"></div>
+
+            <div id="taskAutoStartGroup" style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(36, 48, 71, 0.7);">
+              <label class="switch">
+                <input type="checkbox" id="taskAutoStart" checked />
+                <span class="switch-track"></span>
+                <span id="taskAutoStartLabel">创建后立即加入队列并自动调度启动</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Scheduler Algorithm Info -->
+  <div class="modal-backdrop" id="schedulerInfoModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">多客机任务智能分配原理</div>
+        <button class="modal-close" onclick="closeModal('schedulerInfoModal')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="sched-info-list">
+          <div class="sched-info-item">
+            <div class="sched-info-num">1</div>
+            <div>
+              <div class="sched-info-title">自动资源准入（无需手动设置并发上限）</div>
+              <div class="sched-info-desc">系统根据每台客机的真实空闲 GPU 张数、可用显存、已分配 CPU 核心数与内存安全水位（&lt; 95%）自动决定并行度。例如 4 卡机自动支持 4 个单卡任务并行；纯 CPU 任务自动避开 GPU 节点。</div>
+            </div>
+          </div>
+          <div class="sched-info-item">
+            <div class="sched-info-num">2</div>
+            <div>
+              <div class="sched-info-title">GPU 紧凑装箱（Bin-Packing 防碎片）</div>
+              <div class="sched-info-desc">单卡或小卡任务优先落到卡数刚好匹配的客机（如 1 卡机或已部分占用的机器），避免把完全空闲的 4 卡 / 8 卡整机拆散，保留整机给多卡大任务。</div>
+            </div>
+          </div>
+          <div class="sched-info-item">
+            <div class="sched-info-num">3</div>
+            <div>
+              <div class="sched-info-title">Best-Fit 显存匹配</div>
+              <div class="sched-info-desc">当任务指定了最低空闲显存时，系统优先选择满足条件的最小显存显卡（如小显存任务优先用 24G/40G 卡），把 80G A800/H800 留给大模型任务。</div>
+            </div>
+          </div>
+          <div class="sched-info-item">
+            <div class="sched-info-num">4</div>
+            <div>
+              <div class="sched-info-title">到期时间感知装箱（Deadline Best-Fit）</div>
+              <div class="sched-info-desc">仅调度到剩余可用时间（扣除安全缓冲）大于任务预计耗时的客机；短任务优先消耗即将到期的客机，把长期/无期限客机留给长任务。</div>
+            </div>
+          </div>
+          <div class="sched-info-item">
+            <div class="sched-info-num">5</div>
+            <div>
+              <div class="sched-info-title">Aging 防饥饿 + EASY Backfilling 回填</div>
+              <div class="sched-info-desc">排队任务每等待 30 分钟有效优先级自动 +1（上限 +5）防止饿死；当队首多卡大任务等待空卡时，系统预留其目标客机空闲卡，同时允许能在大任务开始前跑完的短任务（或其他不冲突客机的任务）先行回填，最大化集群利用率。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Network Proxy Manager -->
+  <div class="modal-backdrop" id="proxyModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">网络代理配置</div>
+        <button class="modal-close" onclick="closeModal('proxyModal')" title="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="proxyForm" onsubmit="submitProxyForm(event)" class="proxy-form-grid">
+          <input type="hidden" id="proxyEditId" />
+          <div class="form-group" style="margin-bottom:0;">
+            <label>代理名称 *</label>
+            <input type="text" id="proxyName" required placeholder="例如 Clash-HK" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>代理地址 *</label>
+            <input type="text" id="proxyUrl" required class="mono" placeholder="http://127.0.0.1:7890 或 socks5://host:1080" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>认证用户名（可选）</label>
+            <input type="text" id="proxyUser" placeholder="无认证可留空" autocomplete="off" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>认证密码 <span id="proxyPwHint">（可选）</span></label>
+            <input type="password" id="proxyPass" placeholder="加密存储，无认证可留空" autocomplete="new-password" />
+          </div>
+          <div class="proxy-form-actions">
+            <button type="button" class="btn btn-sm" id="proxyCancelEditBtn" style="display:none;" onclick="resetProxyForm()">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary" id="proxySubmitBtn">+ 添加代理</button>
+          </div>
+        </form>
+        <div class="table-wrap" style="margin-top:14px;">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:20%;">名称</th>
+                <th style="width:38%;">代理地址</th>
+                <th style="width:16%;">认证</th>
+                <th style="width:26%;text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="proxiesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Create User (Admin) -->
+  <div class="modal-backdrop" id="userModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">新增用户</div>
+        <div class="action-row">
+          <button type="submit" form="userForm" class="btn btn-sm btn-primary">创建</button>
+          <button class="modal-close" onclick="closeModal('userModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <form id="userForm" onsubmit="submitCreateUser(event)">
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="form-group">
+              <label>用户名 *（字母/数字/下划线）</label>
+              <input type="text" id="newUserName" required placeholder="例如 bob" />
+            </div>
+            <div class="form-group">
+              <label>显示名称</label>
+              <input type="text" id="newUserDisplay" placeholder="例如 Bob" />
+            </div>
+            <div class="form-group">
+              <label>初始密码 *（至少 4 位）</label>
+              <input type="password" id="newUserPass" required minlength="4" />
+            </div>
+            <div class="form-group">
+              <label>角色</label>
+              <select id="newUserRole">
+                <option value="member">普通成员 (member)</option>
+                <option value="admin">管理员 (admin)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Change Password -->
+  <div class="modal-backdrop" id="passwordModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">修改密码</div>
+        <div class="action-row">
+          <button type="submit" form="passwordForm" class="btn btn-sm btn-primary">保存</button>
+          <button class="modal-close" onclick="closeModal('passwordModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <form id="passwordForm" onsubmit="submitChangePassword(event)">
+        <div class="modal-body">
+          <div class="form-group">
+            <label>当前密码 *</label>
+            <input type="password" id="oldPass" required />
+          </div>
+          <div class="form-group">
+            <label>新密码（至少 4 位）*</label>
+            <input type="password" id="newPass" required minlength="4" />
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Task / Occupancy Logs -->
+  <div class="modal-backdrop" id="logModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="modal-title" id="logModalTitle">任务详情与日志</div>
+        <button class="modal-close" onclick="closeModal('logModal')" title="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div id="logModalMeta" style="margin-bottom: 12px;"></div>
+        <pre class="code-block" id="logModalContent">加载中...</pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="ssh-picker-menu" id="sshPickerMenu"></div>
+  <div class="global-loading-bar" id="globalLoadingBar"></div>
+  <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
+  <div class="hover-tooltip" id="hoverTooltip"></div>
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="static/app.js?v=20261209u"></script>
+</body>
+</html>
