@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261209u" />
+  <link rel="stylesheet" href="static/styles.css?v=20261209v" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -553,9 +553,39 @@
               <label>SSH 用户名 *</label>
               <input type="text" id="srvUser" required placeholder="root" onpaste="handleSshFieldPaste(event)" />
             </div>
-            <div class="form-group">
+            <div class="form-group full">
+              <label>认证方式</label>
+              <input type="hidden" id="srvAuthType" value="password" />
+              <div class="seg-control">
+                <button type="button" class="seg-btn active" id="srvAuthPwBtn" onclick="setServerAuthType('password')">密码登录</button>
+                <button type="button" class="seg-btn" id="srvAuthKeyBtn" onclick="setServerAuthType('key')">SSH 密钥登录（公钥/私钥）</button>
+              </div>
+            </div>
+            <div class="form-group full" id="srvPasswordGroup">
               <label>SSH 密码 <span id="srvPwHint">*</span></label>
               <input type="password" id="srvPass" placeholder="输入 SSH 登录密码" />
+            </div>
+            <div class="form-group full" id="srvKeyGroup" style="display:none;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+                <label style="margin:0;">SSH 私钥 <span id="srvKeyHint">*</span></label>
+                <div class="action-row">
+                  <input type="file" id="srvSshKeyFile" style="display:none;" onchange="handleSshKeyFileUpload(this)" />
+                  <button type="button" class="btn btn-xs" onclick="document.getElementById('srvSshKeyFile').click()">导入私钥文件</button>
+                  <button type="button" class="btn btn-xs btn-primary" onclick="generateSshKeyPairForServer()">生成 Ed25519 密钥对</button>
+                </div>
+              </div>
+              <textarea id="srvSshKey" class="mono" rows="4" spellcheck="false" placeholder="粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 或 PEM 私钥内容"></textarea>
+              <div id="srvPubKeyBox" style="display:none;margin-top:8px;padding:10px;background:#090e18;border:1px solid rgba(52,211,153,0.35);border-radius:8px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                  <span style="font-size:11.5px;color:#34d399;font-weight:600;">已生成公钥（请添加到客机 ~/.ssh/authorized_keys）</span>
+                  <button type="button" class="btn btn-xs btn-success" onclick="copyGeneratedSshPubKey()">复制公钥</button>
+                </div>
+                <textarea id="srvGeneratedPubKey" class="mono" rows="2" readonly style="font-size:11px;min-height:46px;"></textarea>
+              </div>
+              <div style="margin-top:8px;">
+                <label>私钥口令 Passphrase（可选）</label>
+                <input type="password" id="srvSshPassphrase" placeholder="若私钥未加密可留空" />
+              </div>
             </div>
             <div class="form-group">
               <label>到期释放时间</label>
@@ -914,6 +944,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261209u"></script>
+  <script src="static/app.js?v=20261209v"></script>
 </body>
 </html>

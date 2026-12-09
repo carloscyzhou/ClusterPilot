@@ -23,7 +23,10 @@ class ServerCreate(BaseModel):
     host: str = Field(..., min_length=1, max_length=255)
     port: int = Field(default=22, ge=1, le=65535)
     username: str = Field(..., min_length=1, max_length=120)
-    password: str = Field(..., min_length=1)
+    auth_type: str = Field(default="password", pattern="^(password|key)$")
+    password: str = Field(default="")
+    ssh_private_key: str = Field(default="")
+    ssh_key_passphrase: str = Field(default="")
     work_dir: str = Field(default="~/clusterpilot_tasks", max_length=500)
     max_concurrent_tasks: int = Field(default=2, ge=1, le=64)
     release_at: Optional[float] = Field(default=None, description="服务器到期释放时间戳 (Unix seconds)，留空表示无期限")
@@ -41,7 +44,11 @@ class ServerUpdate(BaseModel):
     host: Optional[str] = Field(default=None, min_length=1, max_length=255)
     port: Optional[int] = Field(default=None, ge=1, le=65535)
     username: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    auth_type: Optional[str] = Field(default=None, pattern="^(password|key)$")
     password: Optional[str] = None
+    ssh_private_key: Optional[str] = None
+    ssh_key_passphrase: Optional[str] = None
+    clear_ssh_passphrase: bool = False
     work_dir: Optional[str] = Field(default=None, max_length=500)
     max_concurrent_tasks: Optional[int] = Field(default=None, ge=1, le=64)
     release_at: Optional[float] = None

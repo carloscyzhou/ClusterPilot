@@ -224,6 +224,9 @@ def init_db() -> None:
         _ensure_column(conn, "servers", "use_proxy", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "servers", "proxy_url", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "servers", "proxy_id", "INTEGER REFERENCES proxies(id) ON DELETE SET NULL")
+        _ensure_column(conn, "servers", "auth_type", "TEXT NOT NULL DEFAULT 'password'")
+        _ensure_column(conn, "servers", "ssh_private_key_enc", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "ssh_key_passphrase_enc", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "proxies", "username", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "proxies", "password_enc", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "tasks", "estimated_duration_minutes", "INTEGER NOT NULL DEFAULT 60")
@@ -325,6 +328,9 @@ def _server_row_to_dict(
         "env_status": row["env_status"] if "env_status" in keys else "pending",
         "env_message": row["env_message"] if "env_message" in keys else "",
         "ssh_fingerprint": row["ssh_fingerprint"] if "ssh_fingerprint" in keys else "",
+        "auth_type": (row["auth_type"] if "auth_type" in keys and row["auth_type"] else "password"),
+        "has_ssh_key": bool(row["ssh_private_key_enc"]) if "ssh_private_key_enc" in keys else False,
+        "has_ssh_passphrase": bool(row["ssh_key_passphrase_enc"]) if "ssh_key_passphrase_enc" in keys else False,
         "sort_order": row["sort_order"] if "sort_order" in keys else 0,
         "proxy_id": proxy_id,
         "proxy_name": proxy_name,
@@ -336,7 +342,9 @@ def _server_row_to_dict(
         "updated_at": row["updated_at"],
     }
     if include_password:
-        data["password"] = decrypt_secret(row["password_enc"])
+        data["password"] = decrypt_secret(row["password_enc"]) if row["password_enc"] else ""
+        data["ssh_private_key"] = decrypt_secret(row["ssh_private_key_enc"]) if ("ssh_private_key_enc" in keys and row["ssh_private_key_enc"]) else ""
+        data["ssh_key_passphrase"] = decrypt_secret(row["ssh_key_passphrase_enc"]) if ("ssh_key_passphrase_enc" in keys and row["ssh_key_passphrase_enc"]) else ""
         data["proxy_password"] = proxy_password
     return data
 
@@ -789,25 +797,33 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
 
     proxy_id = data.get("proxy_id")
     use_proxy = bool(data.get("use_proxy")) or (proxy_id is not None)
+    auth_type = "key" if str(data.get("auth_type") or "password").lower() == "key" else "password"
+    pw_raw = data.get("password") or ""
+    key_raw = (data.get("ssh_private_key") or "").strip()
+    passphrase_raw = data.get("ssh_key_passphrase") or ""
 
     with db_session() as conn:
         max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM servers").fetchone()["m"]
         cur = conn.execute(
             """
             INSERT INTO servers (
-                name, host, port, username, password_enc, work_dir,
+                name, host, port, username, password_enc, auth_type,
+                ssh_private_key_enc, ssh_key_passphrase_enc, work_dir,
                 max_concurrent_tasks, release_at, release_buffer_minutes,
                 tags_json, notes, occupancy_config_json, sort_order,
                 proxy_id, use_proxy, proxy_url,
                 idle_since, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
                 data["host"],
                 int(data.get("port", 22)),
                 data["username"],
-                encrypt_secret(data["password"]),
+                encrypt_secret(pw_raw) if pw_raw else "",
+                auth_type,
+                encrypt_secret(key_raw) if key_raw else "",
+                encrypt_secret(passphrase_raw) if passphrase_raw else "",
                 data.get("work_dir", "~/clusterpilot_tasks"),
                 int(data.get("max_concurrent_tasks", 2)),
                 data.get("release_at"),
@@ -907,9 +923,20 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
         fields.append("release_at = ?")
         values.append(updates["release_at"])
 
+    if "auth_type" in updates and updates["auth_type"] in ("password", "key"):
+        fields.append("auth_type = ?")
+        values.append(updates["auth_type"])
     if "password" in updates and updates["password"]:
         fields.append("password_enc = ?")
         values.append(encrypt_secret(updates["password"]))
+    if "ssh_private_key" in updates and (updates["ssh_private_key"] or "").strip():
+        fields.append("ssh_private_key_enc = ?")
+        values.append(encrypt_secret(updates["ssh_private_key"].strip()))
+    if updates.get("clear_ssh_passphrase"):
+        fields.append("ssh_key_passphrase_enc = ''")
+    elif "ssh_key_passphrase" in updates and updates["ssh_key_passphrase"]:
+        fields.append("ssh_key_passphrase_enc = ?")
+        values.append(encrypt_secret(updates["ssh_key_passphrase"]))
     if "tags" in updates and updates["tags"] is not None:
         fields.append("tags_json = ?")
         values.append(json.dumps(updates["tags"]))

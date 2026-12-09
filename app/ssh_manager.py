@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import posixpath
@@ -14,6 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import paramiko
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from app.config import SSH_TIMEOUT
 
@@ -329,6 +332,52 @@ print(json.dumps(res))
 """
 
 
+def load_private_key(key_text: str, passphrase: str = "") -> paramiko.PKey:
+    """Parse an OpenSSH/PEM private key string (Ed25519 / RSA / ECDSA) into a Paramiko PKey."""
+    raw = (key_text or "").strip()
+    if not raw:
+        raise ValueError("SSH 私钥不能为空")
+    pwd = passphrase if passphrase else None
+    key_classes = []
+    for cls_name in ("Ed25519Key", "RSAKey", "ECDSAKey"):
+        cls = getattr(paramiko, cls_name, None)
+        if cls is not None:
+            key_classes.append(cls)
+    last_err: Optional[Exception] = None
+    for cls in key_classes:
+        try:
+            return cls.from_private_key(io.StringIO(raw), password=pwd)
+        except paramiko.PasswordRequiredException:
+            raise ValueError("该 SSH 私钥已加密，请填写私钥口令 (Passphrase)")
+        except paramiko.SSHException as exc:
+            last_err = exc
+            if "incorrect" in str(exc).lower() or "passphrase" in str(exc).lower() or "decrypt" in str(exc).lower():
+                raise ValueError("SSH 私钥口令 (Passphrase) 不正确")
+    raise ValueError(f"无法解析 SSH 私钥（支持 Ed25519 / RSA / ECDSA OpenSSH/PEM 格式）: {last_err or ''}")
+
+
+def generate_ed25519_keypair(comment: str = "clusterpilot") -> Dict[str, str]:
+    """Generate a fresh OpenSSH Ed25519 key pair (private key PEM + authorized_keys public key)."""
+    priv = ed25519.Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.OpenSSH,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_openssh = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.OpenSSH,
+        format=serialization.PublicFormat.OpenSSH,
+    ).decode("utf-8")
+    safe_comment = "".join(ch for ch in (comment or "clusterpilot") if ch.isalnum() or ch in ("-", "_", "@", "."))[:48] or "clusterpilot"
+    pkey = load_private_key(priv_pem)
+    fp = "SHA256:" + base64.b64encode(hashlib.sha256(pkey.asbytes()).digest()).decode("ascii").rstrip("=")
+    return {
+        "private_key": priv_pem,
+        "public_key": f"{pub_openssh} {safe_comment}",
+        "fingerprint": fp,
+    }
+
+
 class SSHManager:
     """Thread-safe SSH connection manager using password authentication."""
 
@@ -337,8 +386,12 @@ class SSHManager:
         self._clients: Dict[int, Tuple[paramiko.SSHClient, str]] = {}
 
     def _conn_fingerprint(self, server: Dict[str, Any]) -> str:
+        auth_type = str(server.get("auth_type") or "password").lower()
         pw = server.get("password", "") or ""
-        pw_hash = hashlib.sha256(pw.encode("utf-8", errors="replace")).hexdigest()[:16]
+        key_txt = server.get("ssh_private_key", "") or ""
+        passphrase = server.get("ssh_key_passphrase", "") or ""
+        cred_raw = f"{auth_type}:{key_txt}:{passphrase}" if auth_type == "key" else f"{auth_type}:{pw}"
+        pw_hash = hashlib.sha256(cred_raw.encode("utf-8", errors="replace")).hexdigest()[:16]
         use_proxy = 1 if (server.get("use_proxy") or server.get("proxy_id")) else 0
         proxy_url = (server.get("proxy_url") or "").strip()
         p_user = (server.get("proxy_username") or "").strip()
@@ -366,19 +419,28 @@ class SSHManager:
                 proxy_username=(server.get("proxy_username") or "").strip(),
                 proxy_password=(server.get("proxy_password") or ""),
             )
-        try:
-            client.connect(
-                hostname=server["host"],
-                port=int(server.get("port", 22)),
-                username=server["username"],
-                password=server.get("password", ""),
-                sock=connect_sock,
-                timeout=SSH_TIMEOUT,
-                auth_timeout=SSH_TIMEOUT,
-                banner_timeout=SSH_TIMEOUT,
-                allow_agent=False,
-                look_for_keys=False,
+        auth_type = str(server.get("auth_type") or "password").lower()
+        connect_kwargs: Dict[str, Any] = {
+            "hostname": server["host"],
+            "port": int(server.get("port", 22)),
+            "username": server["username"],
+            "sock": connect_sock,
+            "timeout": SSH_TIMEOUT,
+            "auth_timeout": SSH_TIMEOUT,
+            "banner_timeout": SSH_TIMEOUT,
+            "allow_agent": False,
+            "look_for_keys": False,
+        }
+        if auth_type == "key":
+            pkey = load_private_key(
+                server.get("ssh_private_key", ""),
+                server.get("ssh_key_passphrase", ""),
             )
+            connect_kwargs["pkey"] = pkey
+        else:
+            connect_kwargs["password"] = server.get("password", "")
+        try:
+            client.connect(**connect_kwargs)
         except Exception:
             if connect_sock is not None:
                 try:

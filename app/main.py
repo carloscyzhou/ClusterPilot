@@ -62,7 +62,7 @@ from app.scheduler import (
     poll_all_servers,
     poll_server,
 )
-from app.ssh_manager import ssh_manager
+from app.ssh_manager import generate_ed25519_keypair, load_private_key, ssh_manager
 from app.ssh_session_mgr import http_ssh_mgr, kill_persistent_shell, open_persistent_shell
 from app.ws_manager import build_cluster_snapshot, build_server_detail_snapshot, ws_manager
 
@@ -698,12 +698,31 @@ def reorder_servers_endpoint(
     return {"ok": True, "servers": servers}
 
 
+@api_router.post("/api/ssh/keygen")
+async def generate_ssh_keypair_api(
+    payload: Optional[Dict[str, Any]] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    comment = str((payload or {}).get("comment") or f"{user['username']}@clusterpilot").strip()
+    return generate_ed25519_keypair(comment=comment)
+
+
 @api_router.post("/api/servers")
 async def create_server(
     payload: ServerCreate,
     request: Request,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
+    if payload.auth_type == "key":
+        if not (payload.ssh_private_key or "").strip():
+            raise HTTPException(status_code=400, detail="密钥登录模式必须提供 SSH 私钥")
+        try:
+            load_private_key(payload.ssh_private_key, payload.ssh_key_passphrase)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    else:
+        if not (payload.password or ""):
+            raise HTTPException(status_code=400, detail="密码登录模式必须提供 SSH 密码")
     try:
         server = db.create_server(payload.model_dump())
     except sqlite3.IntegrityError:
@@ -746,10 +765,23 @@ async def update_server(
     request: Request,
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    existing = db.get_server(server_id)
+    existing = db.get_server(server_id, include_password=True)
     if not existing:
         raise HTTPException(status_code=404, detail="服务器不存在")
     updates = payload.model_dump(exclude_unset=True)
+    target_auth = updates.get("auth_type") or existing.get("auth_type") or "password"
+    if target_auth == "key":
+        key_val = (updates.get("ssh_private_key") or "").strip() or (existing.get("ssh_private_key") or "").strip()
+        if not key_val:
+            raise HTTPException(status_code=400, detail="密钥登录模式必须提供 SSH 私钥")
+        if (updates.get("ssh_private_key") or "").strip() or updates.get("ssh_key_passphrase") is not None or updates.get("clear_ssh_passphrase"):
+            pass_val = "" if updates.get("clear_ssh_passphrase") else (
+                updates.get("ssh_key_passphrase") if updates.get("ssh_key_passphrase") is not None else (existing.get("ssh_key_passphrase") or "")
+            )
+            try:
+                load_private_key(key_val, pass_val)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
     # Only reset env_status if target machine identity (host/port/username) actually changed;
     # password or release_at changes do NOT require re-checking environment!
     endpoint_changed = any(
@@ -763,7 +795,7 @@ async def update_server(
         updated = db.update_server(server_id, updates)
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="服务器名称冲突")
-    if any(k in updates for k in ("host", "port", "username", "password", "proxy_id", "clear_proxy", "use_proxy", "proxy_url")):
+    if any(k in updates for k in ("host", "port", "username", "auth_type", "password", "ssh_private_key", "ssh_key_passphrase", "clear_ssh_passphrase", "proxy_id", "clear_proxy", "use_proxy", "proxy_url")):
         ssh_manager.close_server(server_id)
     audit_web(
         user,

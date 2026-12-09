@@ -3125,9 +3125,69 @@ async function deleteProxy(id, name) {
   }
 }
 
+function setServerAuthType(mode) {
+  const isKey = mode === "key";
+  const sid = document.getElementById("srvId").value;
+  const existing = sid ? state.servers.find((x) => String(x.id) === String(sid)) : null;
+  document.getElementById("srvAuthType").value = isKey ? "key" : "password";
+  document.getElementById("srvAuthPwBtn").classList.toggle("active", !isKey);
+  document.getElementById("srvAuthKeyBtn").classList.toggle("active", isKey);
+  document.getElementById("srvPasswordGroup").style.display = isKey ? "none" : "block";
+  document.getElementById("srvKeyGroup").style.display = isKey ? "block" : "none";
+  document.getElementById("srvPass").required = !isKey && !sid;
+  const keyNeedReq = isKey && !(existing && existing.has_ssh_key);
+  document.getElementById("srvSshKey").required = keyNeedReq;
+  document.getElementById("srvKeyHint").textContent = keyNeedReq ? "*" : "(已配置私钥，留空则不修改)";
+}
+
+function handleSshKeyFileUpload(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("srvSshKey").value = String(reader.result || "").trim();
+    toast(`已载入私钥文件: ${file.name}`, "success");
+  };
+  reader.readAsText(file);
+  input.value = "";
+}
+
+async function generateSshKeyPairForServer() {
+  try {
+    const name = (document.getElementById("srvName").value || "").trim();
+    const res = await api("/api/ssh/keygen", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ comment: name ? `clusterpilot-${name}` : "clusterpilot" }),
+    });
+    document.getElementById("srvSshKey").value = res.private_key || "";
+    document.getElementById("srvGeneratedPubKey").value = res.public_key || "";
+    document.getElementById("srvPubKeyBox").style.display = "block";
+    document.getElementById("srvSshPassphrase").value = "";
+    toast("已生成 Ed25519 密钥对，请复制公钥配置到客机 authorized_keys", "success");
+  } catch (err) {
+    toast(`生成失败: ${err.message}`, "error");
+  }
+}
+
+async function copyGeneratedSshPubKey() {
+  const pub = document.getElementById("srvGeneratedPubKey").value;
+  if (!pub) return;
+  try {
+    await navigator.clipboard.writeText(pub);
+    toast("公钥已复制到剪贴板", "success");
+  } catch {
+    document.getElementById("srvGeneratedPubKey").select();
+    document.execCommand("copy");
+    toast("公钥已复制", "success");
+  }
+}
+
 async function openServerModal(serverId = null) {
   document.getElementById("serverForm").reset();
   document.getElementById("srvId").value = serverId || "";
+  document.getElementById("srvPubKeyBox").style.display = "none";
+  document.getElementById("srvGeneratedPubKey").value = "";
   if (!state.proxies) {
     await loadProxies();
   }
@@ -3139,7 +3199,6 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvHost").value = s.host;
     document.getElementById("srvPort").value = s.port;
     document.getElementById("srvUser").value = s.username;
-    document.getElementById("srvPass").required = false;
     document.getElementById("srvPwHint").textContent = "(留空则不修改)";
     document.getElementById("srvReleaseAt").value = toLocalDatetimeInput(s.release_at);
     document.getElementById("srvReleaseBuffer").value = s.release_buffer_minutes ?? 10;
@@ -3147,12 +3206,13 @@ async function openServerModal(serverId = null) {
     populateProxySelect(s.proxy_id || "");
     document.getElementById("srvTags").value = (s.tags || []).join(", ");
     document.getElementById("srvNotes").value = s.notes || "";
+    setServerAuthType(s.auth_type || "password");
   } else {
     document.getElementById("serverModalTitle").textContent = "添加客机服务器";
-    document.getElementById("srvPass").required = true;
     document.getElementById("srvPwHint").textContent = "*";
     document.getElementById("srvReleaseBuffer").value = 10;
     populateProxySelect("");
+    setServerAuthType("password");
   }
   openModal("serverModal");
 }
@@ -3161,6 +3221,7 @@ async function submitServerForm(e) {
   e.preventDefault();
   await withFormSubmit(e.target, async () => {
     const sid = document.getElementById("srvId").value;
+    const authType = document.getElementById("srvAuthType").value || "password";
     const releaseStr = document.getElementById("srvReleaseAt").value;
     const releaseTs = releaseStr ? Math.floor(new Date(releaseStr).getTime() / 1000) : null;
 
@@ -3169,6 +3230,7 @@ async function submitServerForm(e) {
       host: document.getElementById("srvHost").value.trim(),
       port: Number(document.getElementById("srvPort").value || 22),
       username: document.getElementById("srvUser").value.trim(),
+      auth_type: authType,
       work_dir: document.getElementById("srvWorkDir").value.trim() || "~/clusterpilot_tasks",
       release_buffer_minutes: Number(document.getElementById("srvReleaseBuffer").value || 10),
       tags: document.getElementById("srvTags").value.split(",").map((x) => x.trim()).filter(Boolean),
@@ -3186,8 +3248,15 @@ async function submitServerForm(e) {
     } else if (sid) {
       payload.clear_release_at = true;
     }
-    const pw = document.getElementById("srvPass").value;
-    if (pw) payload.password = pw;
+    if (authType === "key") {
+      const keyVal = document.getElementById("srvSshKey").value.trim();
+      if (keyVal) payload.ssh_private_key = keyVal;
+      const passVal = document.getElementById("srvSshPassphrase").value;
+      if (passVal) payload.ssh_key_passphrase = passVal;
+    } else {
+      const pw = document.getElementById("srvPass").value;
+      if (pw) payload.password = pw;
+    }
 
     try {
       if (sid) {

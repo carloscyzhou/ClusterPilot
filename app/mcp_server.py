@@ -52,7 +52,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "add_server",
-        "description": "添加一台通过 SSH 密码管理的客机服务器，可设置到期释放时间（release_at Unix 时间戳）。",
+        "description": "添加一台通过 SSH 密码或 SSH 私钥管理的客机服务器，可设置到期释放时间（release_at Unix 时间戳）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -60,7 +60,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "host": {"type": "string", "description": "IP 或主机名"},
                 "port": {"type": "integer", "default": 22},
                 "username": {"type": "string", "description": "SSH 用户名"},
-                "password": {"type": "string", "description": "SSH 密码"},
+                "auth_type": {"type": "string", "enum": ["password", "key"], "default": "password", "description": "认证方式：password(密码) 或 key(SSH 私钥)"},
+                "password": {"type": "string", "description": "SSH 密码（auth_type=password 时必填）"},
+                "ssh_private_key": {"type": "string", "description": "SSH 私钥 PEM/OpenSSH 内容（auth_type=key 时必填）"},
+                "ssh_key_passphrase": {"type": "string", "description": "可选，SSH 私钥加密口令"},
                 "work_dir": {"type": "string", "default": "~/clusterpilot_tasks"},
                 "max_concurrent_tasks": {"type": "integer", "default": 2},
                 "release_at": {"type": "number", "description": "可选，服务器到期释放时间戳 (Unix 秒)"},
@@ -68,7 +71,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "notes": {"type": "string", "default": ""},
             },
-            "required": ["name", "host", "username", "password"],
+            "required": ["name", "host", "username"],
         },
     },
     {
