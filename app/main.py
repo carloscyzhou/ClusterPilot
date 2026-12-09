@@ -153,6 +153,12 @@ if BASE_PATH:
 
 
 @api_router.get("", include_in_schema=False)
+def serve_index_no_slash():
+    if BASE_PATH:
+        return RedirectResponse(url=f"{BASE_PATH}/")
+    return serve_index()
+
+
 @api_router.get("/", include_in_schema=False)
 def serve_index():
     index_file = STATIC_DIR / "index.html"
