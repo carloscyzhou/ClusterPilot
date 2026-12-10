@@ -25,6 +25,7 @@ const state = {
   auditLoading: false,
   users: [],
   taskFilter: "",
+  taskServerFilter: "",
   activeView: "dashboard",
   ws: null,
   wsReconnectTimer: null,
@@ -1433,6 +1434,53 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 
+function setTaskServerFilter(serverId) {
+  state.taskServerFilter = serverId ? String(serverId) : "";
+  state.tasksVisibleLimit = 30;
+  const sel = document.getElementById("taskServerFilter");
+  if (sel && sel.value !== state.taskServerFilter) sel.value = state.taskServerFilter;
+  renderTasks();
+}
+
+function syncTaskServerFilterOptions() {
+  const sel = document.getElementById("taskServerFilter");
+  if (!sel) return;
+  const cur = state.taskServerFilter || "";
+  const opts = [`<option value="">全部客机</option>`].concat(
+    (state.servers || []).map((s) => `<option value="${s.id}" ${String(s.id) === cur ? "selected" : ""}>${esc(s.name)}</option>`)
+  );
+  const html = opts.join("");
+  if (sel.dataset.lastHtml !== html) {
+    sel.innerHTML = html;
+    sel.dataset.lastHtml = html;
+    sel.value = cur;
+  }
+}
+
+function openServerHistoryTasks(serverId) {
+  closeServerDetail();
+  state.taskFilter = "";
+  state.taskServerFilter = String(serverId);
+  state.tasksVisibleLimit = 30;
+  document.querySelectorAll("#taskFilterBar .chip").forEach((c) => {
+    c.classList.toggle("active", (c.dataset.status || "") === "");
+  });
+  syncTaskServerFilterOptions();
+  switchView("tasks");
+  renderTasks();
+}
+
+function getFilteredTasks() {
+  return (state.tasks || []).filter((t) => {
+    if (state.taskFilter && t.status !== state.taskFilter) return false;
+    if (state.taskServerFilter) {
+      const sid = String(t.assigned_server_id || t.server_id || "");
+      if (sid !== state.taskServerFilter) return false;
+    }
+    return true;
+  });
+}
+
 document.getElementById("taskFilterBar").addEventListener("click", (e) => {
   const chip = e.target.closest(".chip");
   if (!chip) return;
@@ -1569,6 +1617,8 @@ async function openServerDetail(serverId) {
   document.getElementById("detailModalTitle").textContent = srv ? `客机详情 - ${srv.name}` : `客机 #${serverId}`;
   document.getElementById("detailModalSub").textContent = srv ? `${srv.username}@${srv.host}:${srv.port}` : "";
   document.getElementById("detailSshBtn").onclick = () => openWebSsh(serverId);
+  const histBtn = document.getElementById("detailHistoryTasksBtn");
+  if (histBtn) histBtn.onclick = () => openServerHistoryTasks(serverId);
   document.getElementById("detailCharts").innerHTML = `<div style="color:var(--text-muted);font-size:13px;">正在拉取实时曲线与进程...</div>`;
   document.getElementById("detailProcessesBody").innerHTML = `<tr><td colspan="9" class="empty-state">加载中...</td></tr>`;
   openModal("serverDetailModal");
@@ -2558,9 +2608,8 @@ function renderServersTable() {
 function renderTasks() {
   const tbody = document.getElementById("tasksTableBody");
   const footer = document.getElementById("tasksLazyFooter");
-  const filtered = state.taskFilter
-    ? state.tasks.filter((t) => t.status === state.taskFilter)
-    : state.tasks;
+  syncTaskServerFilterOptions();
+  const filtered = getFilteredTasks();
 
   if (!filtered.length) {
     tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无匹配的训练任务</td></tr>`;
@@ -2638,9 +2687,7 @@ function renderTasks() {
   if (!box) return;
   box.addEventListener("scroll", () => {
     if (box.scrollTop + box.clientHeight >= box.scrollHeight - 80) {
-      const filteredLen = state.taskFilter
-        ? state.tasks.filter((t) => t.status === state.taskFilter).length
-        : state.tasks.length;
+      const filteredLen = getFilteredTasks().length;
       const cur = state.taskVisibleLimit || 30;
       if (cur < filteredLen) {
         state.taskVisibleLimit = cur + 30;

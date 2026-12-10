@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261210a" />
+  <link rel="stylesheet" href="static/styles.css?v=20261210b" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -206,6 +206,9 @@
         <button class="chip" data-status="completed">已完成</button>
         <button class="chip" data-status="failed">失败</button>
         <button class="chip" data-status="stopped">已停止</button>
+        <select id="taskServerFilter" onchange="setTaskServerFilter(this.value)" style="width:auto;min-width:130px;height:30px;padding:0 10px;font-size:12px;margin-left:auto;">
+          <option value="">全部客机</option>
+        </select>
       </div>
 
       <div class="card tasks-card">
@@ -437,6 +440,7 @@
           <div id="detailModalSub" class="mono" style="font-size:12px;color:var(--text-muted);margin-top:2px;"></div>
         </div>
         <div class="action-row">
+          <button class="btn btn-sm" id="detailHistoryTasksBtn">历史任务</button>
           <button class="btn btn-sm btn-primary" id="detailSshBtn">打开 SSH 终端</button>
           <button class="modal-close" onclick="closeServerDetail()" title="关闭">&times;</button>
         </div>
@@ -951,6 +955,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261210a"></script>
+  <script src="static/app.js?v=20261210b"></script>
 </body>
 </html>

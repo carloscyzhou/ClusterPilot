@@ -459,9 +459,17 @@ def reconcile_server_occupancy(server: Dict[str, Any]) -> None:
             stop_occupier(server)
         return
 
-    active_count = db.count_active_tasks_on_server(sid)
-    if active_count > 0:
-        # Busy with managed training tasks: clear idle timer and stop occupier if running
+    active_tasks = db.list_active_tasks_on_server(sid)
+    active_count = len(active_tasks)
+    has_gpu_task = any(int(t.get("gpu_count") or 0) > 0 for t in active_tasks)
+    gpus = (server.get("last_metrics") or {}).get("gpus") or []
+    gpu_actually_busy = any(
+        int(g.get("util_percent", 0) or 0) >= 5 or int(g.get("mem_used_mb", 0) or 0) >= 512
+        for g in gpus
+    )
+
+    if active_count > 0 and has_gpu_task and gpu_actually_busy:
+        # Managed GPU task is actively using GPU: clear idle timer and yield 100% immediately
         if server.get("idle_since") is not None:
             db.update_server(sid, {"idle_since": None})
         if occ_status == "running" or occ_pid:
@@ -469,6 +477,12 @@ def reconcile_server_occupancy(server: Dict[str, Any]) -> None:
         if occ_status != "monitoring":
             db.update_server(sid, {"occupancy_status": "monitoring", "occupancy_error": ""})
         return
+
+    # If a GPU task is running but GPU is completely idle (0% util & <512MB VRAM),
+    # use a 30s grace period before starting keepalive occupancy to avoid thrashing during brief model loads.
+    effective_idle_threshold = (
+        max(cfg.idle_threshold_seconds, 30) if (active_count > 0 and has_gpu_task) else cfg.idle_threshold_seconds
+    )
 
     # Always probe remote worker directly by script identity (`occupy.pid` + `/proc/*/cmdline`).
     # Even if SSH disconnected earlier, master restarted, or DB `occupancy_pid` was lost/stale,
@@ -525,13 +539,13 @@ def reconcile_server_occupancy(server: Dict[str, Any]) -> None:
     now = time.time()
     idle_since = server.get("idle_since")
     if idle_since is None:
-        if cfg.idle_threshold_seconds <= 5:
+        if effective_idle_threshold <= 5:
             start_occupier(server)
             return
         db.update_server(sid, {"idle_since": now, "occupancy_status": "monitoring", "occupancy_error": ""})
         return
 
-    if (now - float(idle_since)) >= cfg.idle_threshold_seconds:
+    if (now - float(idle_since)) >= effective_idle_threshold:
         start_occupier(server)
     elif occ_status != "monitoring":
         db.update_server(sid, {"occupancy_status": "monitoring", "occupancy_error": ""})
