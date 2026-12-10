@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import os
 import shlex
 import threading
@@ -25,7 +26,8 @@ def _ensure_remote_pty_daemon(client: paramiko.SSHClient) -> bool:
     """Upload pty_daemon.py to ~/.clusterpilot_pty/pty_daemon.py via SFTP if missing or changed."""
     if not _PTY_DAEMON_LOCAL.exists():
         return False
-    local_size = _PTY_DAEMON_LOCAL.stat().st_size
+    raw_bytes = _PTY_DAEMON_LOCAL.read_bytes().replace(b"\r\n", b"\n")
+    local_size = len(raw_bytes)
     sftp = None
     try:
         sftp = client.open_sftp()
@@ -48,7 +50,7 @@ def _ensure_remote_pty_daemon(client: paramiko.SSHClient) -> bool:
             pass
         if need_upload:
             tmp_path = f"{remote_path}.tmp.{os.getpid()}.{int(time.time() * 1000)}"
-            sftp.put(str(_PTY_DAEMON_LOCAL), tmp_path)
+            sftp.putfo(io.BytesIO(raw_bytes), tmp_path)
             try:
                 sftp.chmod(tmp_path, 0o700)
             except IOError:

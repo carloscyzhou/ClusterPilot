@@ -565,15 +565,22 @@ class SSHManager:
             raise RuntimeError(f"创建远程目录失败: {err.strip()}")
         return resolved
 
-    def upload_file(self, server: Dict[str, Any], local_path: str, remote_path: str) -> str:
+    def upload_file(self, server: Dict[str, Any], local_path: str, remote_path: str, normalize_lf: Optional[bool] = None) -> str:
         resolved = self.resolve_remote_path(server, remote_path)
         parent = posixpath.dirname(resolved)
         if parent:
             self.ensure_remote_dir(server, parent)
+        if normalize_lf is None:
+            normalize_lf = str(local_path).lower().endswith((".sh", ".py"))
         client = self.get_client(server)
         sftp = client.open_sftp()
         try:
-            sftp.put(local_path, resolved)
+            if normalize_lf:
+                with open(local_path, "rb") as f:
+                    raw = f.read().replace(b"\r\n", b"\n")
+                sftp.putfo(io.BytesIO(raw), resolved)
+            else:
+                sftp.put(local_path, resolved)
         finally:
             sftp.close()
         return resolved
