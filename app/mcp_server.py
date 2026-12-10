@@ -795,11 +795,19 @@ _sse_sessions: Dict[str, Dict[str, Any]] = {}
 async def mcp_streamable_http(
     request: Request,
     authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     api_key: Optional[str] = Query(default=None),
+    token: Optional[str] = Query(default=None),
     mcp_session_id: Optional[str] = Header(default=None, alias="Mcp-Session-Id"),
 ):
     """MCP Streamable HTTP endpoint (POST {BASE_PATH}/mcp). Requires personal MCP Key."""
-    actor = resolve_mcp_actor(authorization, api_key, ip_address=get_client_ip(request))
+    actor = resolve_mcp_actor(
+        authorization,
+        api_key,
+        ip_address=get_client_ip(request),
+        x_api_key=x_api_key,
+        token_query=token,
+    )
     body = await request.json()
     session_id = mcp_session_id or uuid.uuid4().hex
 
@@ -821,10 +829,18 @@ async def mcp_streamable_http(
 async def mcp_sse_stream(
     request: Request,
     authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     api_key: Optional[str] = Query(default=None),
+    token: Optional[str] = Query(default=None),
 ):
     """Legacy MCP SSE endpoint (GET {BASE_PATH}/mcp/sse). Requires personal MCP Key."""
-    actor = resolve_mcp_actor(authorization, api_key, ip_address=get_client_ip(request))
+    actor = resolve_mcp_actor(
+        authorization,
+        api_key,
+        ip_address=get_client_ip(request),
+        x_api_key=x_api_key,
+        token_query=token,
+    )
     session_id = uuid.uuid4().hex
     queue: asyncio.Queue = asyncio.Queue()
     _sse_sessions[session_id] = {"queue": queue, "actor": actor}
@@ -853,15 +869,23 @@ async def mcp_sse_messages(
     request: Request,
     session_id: str = Query(...),
     authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     api_key: Optional[str] = Query(default=None),
+    token: Optional[str] = Query(default=None),
 ):
     """Legacy MCP SSE message receiver (POST {BASE_PATH}/mcp/messages?session_id=...)."""
     sess = _sse_sessions.get(session_id)
     if sess is None:
         raise HTTPException(status_code=404, detail="SSE session not found")
     actor = sess["actor"]
-    if authorization or api_key:
-        actor = resolve_mcp_actor(authorization, api_key, ip_address=get_client_ip(request))
+    if authorization or x_api_key or api_key or token:
+        actor = resolve_mcp_actor(
+            authorization,
+            api_key,
+            ip_address=get_client_ip(request),
+            x_api_key=x_api_key,
+            token_query=token,
+        )
     body = await request.json()
     resp = await asyncio.to_thread(handle_mcp_message, body, actor)
     if resp is not None:

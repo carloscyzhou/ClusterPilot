@@ -36,6 +36,7 @@ class ServerCreate(BaseModel):
     proxy_id: Optional[int] = None
     use_proxy: bool = False
     proxy_url: str = Field(default="", max_length=500)
+    occupancy_enabled: Optional[bool] = None
     occupancy_config: Optional[OccupancyConfig] = None
 
 
@@ -60,6 +61,7 @@ class ServerUpdate(BaseModel):
     clear_proxy: bool = False
     use_proxy: Optional[bool] = None
     proxy_url: Optional[str] = Field(default=None, max_length=500)
+    occupancy_enabled: Optional[bool] = None
     occupancy_config: Optional[OccupancyConfig] = None
 
 

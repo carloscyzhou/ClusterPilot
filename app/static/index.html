@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261209v" />
+  <link rel="stylesheet" href="static/styles.css?v=20261210a" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -607,6 +607,13 @@
               </div>
             </div>
             <div class="form-group full">
+              <label class="switch">
+                <input type="checkbox" id="srvOccEnabled" checked />
+                <span class="switch-track"></span>
+                <span>启用空闲占用守护（客机空闲时自动保活，有训练任务时自动释放）</span>
+              </label>
+            </div>
+            <div class="form-group full">
               <label>标签</label>
               <input type="text" id="srvTags" placeholder="A100, 实验室, 8卡" />
             </div>
@@ -944,6 +951,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261209v"></script>
+  <script src="static/app.js?v=20261210a"></script>
 </body>
 </html>

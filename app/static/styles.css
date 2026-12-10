@@ -540,6 +540,25 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
   z-index: 100; padding: 16px;
 }
 .modal-backdrop.open { display: flex; }
+#logModal .modal {
+  width: min(1280px, 96vw);
+  height: 92vh;
+  max-height: 92vh;
+}
+#logModal .modal-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+}
+#logModal #logModalContent {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  height: 100%;
+  overflow: auto;
+}
 
 /* Fixed-layout Tables (zero column/row jitter on online/offline or data changes) */
 #view-servers table,

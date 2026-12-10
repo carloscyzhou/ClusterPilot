@@ -2674,10 +2674,14 @@ function occupancyFieldsHtml(prefix, cfg, saveBtnHtml = "") {
   const gpuUtil = Number(cfg.gpu_util_target ?? 30);
   const cpuUtil = Number(cfg.cpu_util_target ?? 25);
 
+  const isServerOcc = prefix.startsWith("socc_");
+  const serverIdFromPrefix = isServerOcc ? Number(prefix.slice(5)) : null;
+  const enabledOnChange = isServerOcc ? ` onchange="saveServerOccupancy(${serverIdFromPrefix}, true)"` : "";
+
   return `
     <div class="occ-topbar">
       <label class="switch">
-        <input type="checkbox" id="${prefix}_enabled" ${cfg.enabled ? "checked" : ""} />
+        <input type="checkbox" id="${prefix}_enabled" ${cfg.enabled ? "checked" : ""}${enabledOnChange} />
         <span class="switch-track"></span>
         <span>启用自动空闲守护</span>
       </label>
@@ -3204,6 +3208,8 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvReleaseBuffer").value = s.release_buffer_minutes ?? 10;
     document.getElementById("srvWorkDir").value = s.work_dir;
     populateProxySelect(s.proxy_id || "");
+    const occEn = document.getElementById("srvOccEnabled");
+    if (occEn) occEn.checked = s.occupancy_config ? s.occupancy_config.enabled !== false : true;
     document.getElementById("srvTags").value = (s.tags || []).join(", ");
     document.getElementById("srvNotes").value = s.notes || "";
     setServerAuthType(s.auth_type || "password");
@@ -3212,6 +3218,8 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvPwHint").textContent = "*";
     document.getElementById("srvReleaseBuffer").value = 10;
     populateProxySelect("");
+    const occEn = document.getElementById("srvOccEnabled");
+    if (occEn) occEn.checked = true;
     setServerAuthType("password");
   }
   openModal("serverModal");
@@ -3235,6 +3243,7 @@ async function submitServerForm(e) {
       release_buffer_minutes: Number(document.getElementById("srvReleaseBuffer").value || 10),
       tags: document.getElementById("srvTags").value.split(",").map((x) => x.trim()).filter(Boolean),
       notes: document.getElementById("srvNotes").value.trim(),
+      occupancy_enabled: document.getElementById("srvOccEnabled") ? document.getElementById("srvOccEnabled").checked : true,
     };
     const proxyVal = document.getElementById("srvProxyId").value;
     if (proxyVal) {

@@ -126,6 +126,10 @@ def apply_occupancy_config_smoothly(server: Dict[str, Any]) -> Tuple[bool, str]:
     if not cfg.enabled:
         return stop_occupier(server)
 
+    # Ensure idle_since is set so reconcile_server_occupancy immediately takes over even if bg task races
+    if server.get("idle_since") is None:
+        db.update_server(sid, {"idle_since": time.time()})
+
     if db.count_active_tasks_on_server(sid) > 0:
         push_occupier_config(server)
         return True, "参数已保存（当前有训练任务运行中，空闲后按新参数接管）"
@@ -194,7 +198,9 @@ def stop_occupier(server: Dict[str, Any]) -> Tuple[bool, str]:
                 f"kill -KILL -{int(pid)} 2>/dev/null || kill -KILL {int(pid)} 2>/dev/null || true; "
             )
         # Also clean up any stray occupy_worker.py processes in this occupier dir
-        kill_cmd += f"pkill -f {shlex.quote(posixpath.join(rdir, 'occupy_worker.py'))} 2>/dev/null || true"
+        # Use [o]ccupy_worker.py regex trick so pkill -f never matches its own `sh -c` shell!
+        occ_pattern = posixpath.join(rdir, "[o]ccupy_worker.py")
+        kill_cmd += f"pkill -f {shlex.quote(occ_pattern)} 2>/dev/null || true"
         ssh_manager.exec_command(server, kill_cmd, timeout=15)
         db.update_server(
             sid,

@@ -794,6 +794,8 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
         occ_cfg = get_default_occupancy_config()
     else:
         occ_cfg = OccupancyConfig(**occ_cfg).model_dump()
+    if data.get("occupancy_enabled") is not None:
+        occ_cfg["enabled"] = bool(data["occupancy_enabled"])
 
     proxy_id = data.get("proxy_id")
     use_proxy = bool(data.get("use_proxy")) or (proxy_id is not None)
@@ -945,6 +947,12 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
         values.append(json.dumps(updates["last_metrics"]))
     if "occupancy_config" in updates and updates["occupancy_config"] is not None:
         occ = OccupancyConfig(**updates["occupancy_config"]).model_dump()
+        fields.append("occupancy_config_json = ?")
+        values.append(json.dumps(occ))
+    elif "occupancy_enabled" in updates and updates["occupancy_enabled"] is not None:
+        cur_srv = get_server(server_id)
+        occ = OccupancyConfig(**((cur_srv or {}).get("occupancy_config") or {})).model_dump()
+        occ["enabled"] = bool(updates["occupancy_enabled"])
         fields.append("occupancy_config_json = ?")
         values.append(json.dumps(occ))
 

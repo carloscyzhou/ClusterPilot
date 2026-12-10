@@ -46,13 +46,21 @@ def resolve_mcp_actor(
     authorization: Optional[str] = None,
     api_key_query: Optional[str] = None,
     ip_address: str = "",
+    x_api_key: Optional[str] = None,
+    token_query: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Authenticate an MCP request using:
     1. Personal user MCP key (cp_mcp_...) -> attributes action to that user + key name.
     2. Global CLUSTERPILOT_MCP_API_KEY env var (if configured) -> attributes to system-mcp.
+    Accepts Authorization: Bearer <key>, X-API-Key header, ?api_key=<key>, or ?token=<key>.
     """
-    token = _extract_bearer(authorization) or (api_key_query or "").strip()
+    token = (
+        _extract_bearer(authorization)
+        or (x_api_key or "").strip()
+        or (api_key_query or "").strip()
+        or (token_query or "").strip()
+    )
     if token:
         resolved = db.resolve_mcp_key(token)
         if resolved:
