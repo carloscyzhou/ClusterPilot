@@ -825,7 +825,12 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
     """Poll one server's system metrics, update running tasks, and reconcile idle occupancy."""
     sid = int(server["id"])
     try:
-        metrics = ssh_manager.probe_system_metrics(server)
+        try:
+            metrics = ssh_manager.probe_system_metrics(server)
+        except Exception:
+            # Drop potentially stale pooled SSH connection and retry once freshly before marking offline
+            ssh_manager.close_server(sid)
+            metrics = ssh_manager.probe_system_metrics(server)
         now = time.time()
         gpus = metrics.get("gpus") or []
         gpu_util_avg = round(sum(g.get("util_percent", 0) for g in gpus) / len(gpus), 1) if gpus else 0.0
@@ -850,18 +855,21 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
             gpu_mem_pct,
         )
 
-        # Update running/paused tasks on this server
+        # Update running/paused tasks on this server (isolated so a single task probe error never marks server offline)
         gpu_procs = metrics.get("gpu_procs") or {}
         tasks = db.list_tasks(server_id=sid)
         for t in tasks:
             if t["status"] not in ("running", "paused") or not t.get("pid"):
                 continue
-            proc = ssh_manager.probe_process_tree(
-                server,
-                int(t["pid"]),
-                int(t["pgid"] or t["pid"]),
-                gpu_procs=gpu_procs,
-            )
+            try:
+                proc = ssh_manager.probe_process_tree(
+                    server,
+                    int(t["pid"]),
+                    int(t["pgid"] or t["pid"]),
+                    gpu_procs=gpu_procs,
+                )
+            except Exception:
+                continue
             if proc["alive"]:
                 new_status = "paused" if proc["paused"] else "running"
                 db.update_task(
@@ -901,18 +909,21 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
                     },
                 )
 
-        # Run one-time environment check on first online connect (never re-check once ready)
-        fresh_server = db.get_server(sid, include_password=True)
-        env_st = (fresh_server or {}).get("env_status")
-        stale_checking = env_st == "checking" and (time.time() - float((fresh_server or {}).get("updated_at") or 0)) > 180
-        if fresh_server and (env_st in ("pending", "failed", "", None) or stale_checking):
-            from app.occupancy import ensure_worker_environment
-            ensure_worker_environment(fresh_server, auto_install=True)
+        # Run one-time environment check on first online connect (isolated from online status)
+        try:
             fresh_server = db.get_server(sid, include_password=True)
+            env_st = (fresh_server or {}).get("env_status")
+            stale_checking = env_st == "checking" and (time.time() - float((fresh_server or {}).get("updated_at") or 0)) > 180
+            if fresh_server and (env_st in ("pending", "failed", "", None) or stale_checking):
+                from app.occupancy import ensure_worker_environment
+                ensure_worker_environment(fresh_server, auto_install=True)
+                fresh_server = db.get_server(sid, include_password=True)
 
-        # Reconcile idle occupancy program
-        if fresh_server:
-            reconcile_server_occupancy(fresh_server)
+            # Reconcile idle occupancy program
+            if fresh_server:
+                reconcile_server_occupancy(fresh_server)
+        except Exception as sub_exc:
+            logger.warning("Post-metrics reconcile error on server %s: %s", server.get("name"), sub_exc)
 
         return db.get_server(sid) or server
     except Exception as exc:
