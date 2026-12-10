@@ -389,7 +389,12 @@ async function fetchStateViaHttp() {
         renderServerDetail();
       }
     }
-  } catch {}
+    state.wsLastMsgAt = Date.now();
+  } catch {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      setWsStatus("disconnected", "连接已断开，重连中...");
+    }
+  }
 }
 
 function startHttpFallback() {
@@ -530,13 +535,23 @@ function connectWebSocket() {
       ws.send(JSON.stringify({ type: "subscribe_server", server_id: state.detailServerId }));
     }
     state.wsPingTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
+      const staleMs = Date.now() - (state.wsLastMsgAt || 0);
+      if (ws.readyState !== WebSocket.OPEN || staleMs > 15000) {
+        // Zombie / half-open WebSocket detected: force-close, show disconnect overlay, and reconnect
+        clearInterval(state.wsPingTimer);
+        state.wsPingTimer = null;
+        try { ws.close(); } catch {}
+        setWsStatus("disconnected", "连接已断开，重连中...");
+        scheduleWsReconnect();
+        return;
+      }
+      try {
         ws.send(JSON.stringify({ type: "ping" }));
+      } catch {
+        setWsStatus("disconnected", "连接已断开，重连中...");
+        scheduleWsReconnect();
       }
-      if (Date.now() - state.wsLastMsgAt > 12000) {
-        fetchStateViaHttp();
-      }
-    }, 8000);
+    }, 5000);
   };
 
   ws.onmessage = (ev) => {
