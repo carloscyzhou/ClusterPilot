@@ -2372,3 +2372,18 @@ html.needs-auth .auth-overlay {
     grid-column: 1 / -1;
   }
 }
+
+/* Fixed-width dual status pills & zero-jump server detail containers */
+.card-status-pill {
+  width: 96px;
+  min-width: 96px;
+  padding: 0 6px;
+  justify-content: center;
+  flex-shrink: 0;
+}
+#detailCharts {
+  min-height: 128px;
+}
+#detailGpus {
+  min-height: 112px;
+}
