@@ -2352,17 +2352,23 @@ function renderDashboard() {
   grid.innerHTML = state.servers
     .map((srv) => {
       const isOnline = srv.status === "online";
-      const occBadge = !isOnline
-        ? ""
-        : (srv.active_tasks || 0) > 0
-        ? `<span class="badge badge-running">任务中</span>`
+      const activeTasksCnt = Number(srv.active_tasks || 0);
+      const taskPill = !isOnline
+        ? `<span class="badge badge-stopped card-status-pill">任务：离线</span>`
+        : activeTasksCnt > 0
+        ? `<span class="badge badge-running card-status-pill">任务：运行中</span>`
+        : `<span class="badge badge-stopped card-status-pill">任务：空闲</span>`;
+
+      const occEnabled = !srv.occupancy_config || srv.occupancy_config.enabled !== false;
+      const occPill = !isOnline
+        ? `<span class="badge badge-stopped card-status-pill">保活：离线</span>`
+        : !occEnabled
+        ? `<span class="badge badge-stopped card-status-pill">保活：已关闭</span>`
         : srv.occupancy_status === "running"
-        ? `<span class="badge badge-purple">占用守护</span>`
-        : srv.occupancy_status === "monitoring"
-        ? `<span class="badge badge-monitoring">监测中</span>`
-        : srv.occupancy_config && srv.occupancy_config.enabled
-        ? `<span class="badge badge-monitoring">监测中</span>`
-        : `<span class="badge badge-stopped">占用已关</span>`;
+        ? `<span class="badge badge-purple card-status-pill">保活：占用中</span>`
+        : srv.occupancy_status === "error"
+        ? `<span class="badge badge-failed card-status-pill">保活：异常</span>`
+        : `<span class="badge badge-monitoring card-status-pill">保活：监测中</span>`;
 
       const envErrBadge = srv.env_status === "failed"
         ? envBadgeHtml(srv)
@@ -2373,12 +2379,13 @@ function renderDashboard() {
         <div class="card server-card-clickable" style="margin-bottom:0;" onclick="openServerDetail(${srv.id})">
           <div class="card-header" style="margin-bottom:8px;">
             <div>
-              <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)}</div>
+              <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)} ${releaseBadgeHtml(srv)}</div>
               <div style="font-size:12px;color:var(--text-muted);" class="mono">${esc(srv.username)}@${esc(srv.host)}:${srv.port}</div>
             </div>
           </div>
           <div class="card-tags-row">
-            ${releaseBadgeHtml(srv)}
+            ${taskPill}
+            ${occPill}
             ${envErrBadge}
           </div>
           <div class="offline-panel">
@@ -2399,13 +2406,13 @@ function renderDashboard() {
       <div class="card server-card-clickable" style="margin-bottom:0;" onclick="openServerDetail(${srv.id})">
         <div class="card-header" style="margin-bottom:8px;">
           <div>
-            <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)}</div>
-            <div style="font-size:12px;color:var(--text-muted);" class="mono">${esc(srv.username)}@${esc(srv.host)}:${srv.port} · 运行任务 ${srv.active_tasks || 0}</div>
+            <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)} ${releaseBadgeHtml(srv)}</div>
+            <div style="font-size:12px;color:var(--text-muted);" class="mono">${esc(srv.username)}@${esc(srv.host)}:${srv.port}</div>
           </div>
         </div>
         <div class="card-tags-row">
-          ${releaseBadgeHtml(srv)}
-          ${occBadge}
+          ${taskPill}
+          ${occPill}
           ${envErrBadge}
           <button class="btn btn-xs" onclick="openWebSsh(${srv.id}, event)">SSH</button>
         </div>
