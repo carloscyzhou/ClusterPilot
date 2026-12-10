@@ -85,7 +85,11 @@ function fmtDateTimeShort(ts) {
     }
     if (!text || !target) return;
     activeEl = target;
-    tip.textContent = text;
+    const isTruncated =
+      !target.getAttribute("data-tip") &&
+      (target.classList.contains("truncate") || target.classList.contains("truncate-cmd") || target.tagName === "TD") &&
+      target.scrollWidth > target.clientWidth + 1;
+    tip.textContent = isTruncated ? `${text}\n（点击复制完整内容）` : text;
     tip.style.display = "block";
     positionTip(e);
   });
@@ -98,6 +102,51 @@ function fmtDateTimeShort(ts) {
     if (activeEl && !activeEl.contains(e.relatedTarget)) {
       activeEl = null;
       tip.style.display = "none";
+    }
+  });
+
+  // Global click-to-copy for any visually truncated table cell / text with ellipsis
+  document.addEventListener("click", (e) => {
+    if (e.target.closest("button, a, input, select, textarea, .task-name-link, .badge-clickable")) return;
+    const sel = window.getSelection && window.getSelection().toString();
+    if (sel && sel.length > 0) return;
+
+    let target = e.target.closest(".truncate, .truncate-cmd");
+    if (!target || target.scrollWidth <= target.clientWidth + 1) {
+      const td = e.target.closest("td");
+      if (td && !td.querySelector("button") && td.scrollWidth > td.clientWidth + 1) {
+        target = td;
+      } else {
+        return;
+      }
+    }
+    const fullText = (target.getAttribute("data-full") || target.textContent || "").replace(/\s+/g, " ").trim();
+    if (!fullText) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(fullText).then(
+        () => toast("已复制完整内容", "success"),
+        () => {
+          const ta = document.createElement("textarea");
+          ta.value = fullText;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          toast("已复制完整内容", "success");
+        }
+      );
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = fullText;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      toast("已复制完整内容", "success");
     }
   });
 })();

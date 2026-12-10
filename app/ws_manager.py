@@ -93,6 +93,7 @@ def build_server_detail_snapshot(server_id: int) -> Optional[Dict[str, Any]]:
         return None
 
     occ_pid = int(server["occupancy_pid"]) if server.get("occupancy_pid") else None
+    task_live_usage: Dict[int, Dict[str, Any]] = {}
     for p in processes:
         pid = int(p["pid"])
         ppid = int(p.get("ppid") or 0)
@@ -100,13 +101,41 @@ def build_server_detail_snapshot(server_id: int) -> Optional[Dict[str, Any]]:
         cmd = p.get("command", "")
         owner_task = _find_owning_task(pid, pgid, cmd)
         if owner_task:
-            p["tag"] = f"训练任务 #{owner_task['id']}"
+            tid = int(owner_task["id"])
+            p["tag"] = f"训练任务 #{tid}"
+            agg = task_live_usage.setdefault(tid, {"cpu_percent": 0.0, "rss_mb": 0.0, "gpu_mem_mb": 0, "process_count": 0})
+            agg["cpu_percent"] = round(agg["cpu_percent"] + float(p.get("cpu_percent") or 0.0), 1)
+            agg["rss_mb"] = round(agg["rss_mb"] + float(p.get("rss_mb") or 0.0), 1)
+            agg["gpu_mem_mb"] += int(p.get("gpu_mem_mb") or 0)
+            agg["process_count"] += 1
         elif occ_pid and (pid == occ_pid or pgid == occ_pid or ppid == occ_pid):
             p["tag"] = "空闲占用程序"
         elif "occupy_worker.py" in cmd:
             p["tag"] = "空闲占用程序"
         else:
             p["tag"] = ""
+
+    # Sync live process-tree totals back to active tasks if DB usage was empty/stale
+    now_ts = time.time()
+    for t in active_tasks:
+        tid = int(t["id"])
+        agg = task_live_usage.get(tid)
+        if agg and (agg["gpu_mem_mb"] > 0 or agg["rss_mb"] > 0 or agg["cpu_percent"] > 0):
+            cur_ru = t.get("resource_usage") or {}
+            if not cur_ru or (cur_ru.get("gpu_mem_mb", 0) == 0 and agg["gpu_mem_mb"] > 0) or (cur_ru.get("rss_mb", 0) == 0 and agg["rss_mb"] > 0):
+                db.update_task(
+                    tid,
+                    {
+                        "resource_usage": {
+                            "cpu_percent": agg["cpu_percent"],
+                            "rss_mb": agg["rss_mb"],
+                            "gpu_mem_mb": agg["gpu_mem_mb"],
+                            "elapsed": cur_ru.get("elapsed", ""),
+                            "process_count": agg["process_count"],
+                            "updated_at": now_ts,
+                        }
+                    },
+                )
 
     safe_server = db.get_server(server_id)
     if safe_server:
