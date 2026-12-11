@@ -1888,7 +1888,7 @@ function renderServerDetail() {
 
 async function killRemoteProcess(serverId, pid, force) {
   const sigText = force ? "强制杀死 (SIGKILL)" : "终止 (SIGTERM)";
-  if (!confirm(`确定要向 PID ${pid} 发送 ${sigText} 吗？`)) return;
+  if (!(await confirmAction({ title: "确认结束进程", message: `确定要向 PID ${pid} 发送 ${sigText} 吗？`, confirmText: "确认结束", danger: true }))) return;
   try {
     const res = await api(`/api/servers/${serverId}/processes/${pid}/kill?force=${force}`, { method: "POST" });
     toast(res.message, "success");
@@ -2018,7 +2018,7 @@ function copyRevealedKey() {
 }
 
 async function deleteMcpKey(id, name) {
-  if (!confirm(`确定吊销 MCP Key「${name}」吗？使用该 Key 的 AI 工具将立即失效。`)) return;
+  if (!(await confirmAction({ title: "确认吊销 MCP Key", message: `确定吊销 MCP Key「${name}」吗？使用该 Key 的 AI 工具将立即失效。`, confirmText: "确认吊销", danger: true }))) return;
   try {
     await api(`/api/mcp-keys/${id}/delete`, { method: "POST" });
     toast("MCP Key 已吊销", "success");
@@ -2203,7 +2203,7 @@ async function resetUserPassword(id, username) {
 }
 
 async function deleteUser(id, username) {
-  if (!confirm(`确定删除用户「${username}」吗？其个人 MCP Key 也会一并失效。`)) return;
+  if (!(await confirmAction({ title: "确认删除用户", message: `确定删除用户「${username}」吗？其个人 MCP Key 也会一并失效。`, confirmText: "确认删除", danger: true }))) return;
   try {
     await api(`/api/users/${id}/delete`, { method: "POST" });
     toast("用户已删除", "success");
@@ -3283,7 +3283,7 @@ async function testProxy(id) {
 }
 
 async function deleteProxy(id, name) {
-  if (!confirm(`确定删除代理「${name}」吗？使用该代理的客机将切换为直连。`)) return;
+  if (!(await confirmAction({ title: "确认删除代理", message: `确定删除代理「${name}」吗？使用该代理的客机将切换为直连。`, confirmText: "确认删除", danger: true }))) return;
   try {
     await api(`/api/proxies/${id}/delete`, { method: "POST" });
     toast("代理已删除", "success");
@@ -3467,7 +3467,7 @@ async function testServer(id) {
 }
 
 async function deleteServer(id, name) {
-  if (!confirm(`确定删除客机「${name}」吗？`)) return;
+  if (!(await confirmAction({ title: "确认删除客机", message: `确定删除客机「${name}」吗？`, confirmText: "确认删除", danger: true }))) return;
   try {
     await api(`/api/servers/${id}/delete`, { method: "POST" });
     toast("客机已删除", "success");
