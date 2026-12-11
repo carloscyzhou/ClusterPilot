@@ -1476,5 +1476,292 @@ async def kill_persistent_ssh_session(
     return {"ok": True}
 
 
+# ---------------- Built-in Google Colab Multi-Account & Runtime Management ----------------
+
+def _persist_colab_token_cb(account_id: int, access_token: str, expires_at: float) -> None:
+    db.update_colab_account(account_id, {"access_token": access_token, "token_expires_at": expires_at})
+
+
+@api_router.get("/api/colab/oauth-url")
+async def get_colab_oauth_url(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    from app.colab_manager import build_oauth_authorize_url
+    return build_oauth_authorize_url()
+
+
+@api_router.get("/api/colab/accounts")
+async def list_colab_accounts_api(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return {"accounts": db.list_colab_accounts()}
+
+
+@api_router.post("/api/colab/accounts")
+async def bind_colab_account_api(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from app.colab_manager import exchange_oauth_code, fetch_account_ccu
+
+    code_or_url = str(payload.get("code_or_url") or "").strip()
+    proxy_id = int(payload["proxy_id"]) if payload.get("proxy_id") else None
+    proxy_url = ""
+    proxy_username = ""
+    proxy_password = ""
+    if proxy_id:
+        p = db.get_proxy(proxy_id, include_password=True)
+        if p:
+            proxy_url = p["url"]
+            proxy_username = p.get("username") or ""
+            proxy_password = p.get("password") or ""
+    try:
+        tok_info = await asyncio.to_thread(
+            exchange_oauth_code,
+            code_or_url,
+            proxy_url,
+            proxy_username,
+            proxy_password,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    tok_info["proxy_id"] = proxy_id
+    acc = db.upsert_colab_account(tok_info)
+
+    # Best-effort initial CCU balance sync
+    full_acc = db.get_colab_account(int(acc["id"]), include_secrets=True)
+    if full_acc:
+        try:
+            ccu = await asyncio.to_thread(fetch_account_ccu, full_acc, _persist_colab_token_cb)
+            acc = db.update_colab_account(int(acc["id"]), {
+                "current_balance": ccu["current_balance"],
+                "consumption_rate_hourly": ccu["consumption_rate_hourly"],
+                "assignments_count": ccu["assignments_count"],
+                "last_synced_at": time.time(),
+                "last_error": "",
+            }) or acc
+        except Exception as exc:
+            acc = db.update_colab_account(int(acc["id"]), {"last_error": str(exc)}) or acc
+
+    audit_web(user, "colab.account.bind", target_type="colab", target_id=acc["id"], target_name=acc["email"], request=request)
+    return {"account": acc}
+
+
+@api_router.post("/api/colab/accounts/{account_id}/refresh")
+async def refresh_colab_account_api(
+    account_id: int,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from app.colab_manager import fetch_account_ccu
+
+    acc = db.get_colab_account(account_id, include_secrets=True)
+    if not acc:
+        raise HTTPException(status_code=404, detail="Colab 账号不存在")
+    try:
+        ccu = await asyncio.to_thread(fetch_account_ccu, acc, _persist_colab_token_cb)
+        updated = db.update_colab_account(account_id, {
+            "current_balance": ccu["current_balance"],
+            "consumption_rate_hourly": ccu["consumption_rate_hourly"],
+            "assignments_count": ccu["assignments_count"],
+            "last_synced_at": time.time(),
+            "last_error": "",
+        })
+        return {"ok": True, "account": updated}
+    except Exception as exc:
+        db.update_colab_account(account_id, {"last_error": str(exc)})
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@api_router.post("/api/colab/accounts/{account_id}/proxy")
+async def update_colab_account_proxy_api(
+    account_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    pid = int(payload["proxy_id"]) if payload.get("proxy_id") else None
+    updated = db.update_colab_account(account_id, {"clear_proxy": pid is None, "proxy_id": pid})
+    if not updated:
+        raise HTTPException(status_code=404, detail="Colab 账号不存在")
+    return {"ok": True, "account": updated}
+
+
+@api_router.post("/api/colab/accounts/{account_id}/delete")
+async def delete_colab_account_api(
+    account_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    acc = db.get_colab_account(account_id)
+    if not acc:
+        raise HTTPException(status_code=404, detail="Colab 账号不存在")
+    db.delete_colab_account(account_id)
+    audit_web(user, "colab.account.delete", target_type="colab", target_id=account_id, target_name=acc["email"], request=request)
+    return {"ok": True}
+
+
+@api_router.post("/api/colab/provision")
+async def provision_colab_server_api(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from app.colab_manager import assign_colab_runtime, fetch_account_ccu
+
+    acc_id_raw = payload.get("account_id")
+    accounts = db.list_colab_accounts(include_secrets=True)
+    if not accounts:
+        raise HTTPException(status_code=400, detail="请先绑定至少一个 Google Colab 账号")
+
+    if acc_id_raw and str(acc_id_raw) != "auto":
+        acc = db.get_colab_account(int(acc_id_raw), include_secrets=True)
+        if not acc:
+            raise HTTPException(status_code=404, detail="指定的 Google 账号不存在")
+    else:
+        # Auto-pick account with highest Compute Units balance and fewest active assignments
+        accounts.sort(key=lambda a: (float(a.get("current_balance") or 0), -int(a.get("assignments_count") or 0)), reverse=True)
+        acc = accounts[0]
+
+    accelerator = str(payload.get("accelerator") or "T4").upper().strip()
+    high_mem = bool(payload.get("high_mem", False))
+    auto_stop_minutes = max(0, min(1440, int(payload.get("auto_stop_minutes", 15))))
+    name = str(payload.get("name") or f"colab-{accelerator.lower()}-{int(time.time()) % 10000}").strip()
+
+    try:
+        rt = await asyncio.to_thread(assign_colab_runtime, acc, accelerator, high_mem, _persist_colab_token_cb)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"分配 Colab 算力失败: {exc}")
+
+    kp = generate_ed25519_keypair(comment=f"colab-{name}")
+    occ_off = OccupancyConfig(enabled=False).model_dump()
+    try:
+        server = db.create_server({
+            "name": name,
+            "host": "colab-runtime",
+            "port": 22,
+            "username": "root",
+            "auth_type": "key",
+            "ssh_private_key": kp["private_key"],
+            "work_dir": "/content/clusterpilot_tasks",
+            "proxy_id": acc.get("proxy_id"),
+            "use_proxy": bool(acc.get("proxy_id")),
+            "provider": "colab",
+            "colab_account_id": int(acc["id"]),
+            "colab_endpoint": rt["endpoint"],
+            "colab_accelerator": rt["accelerator"],
+            "colab_high_mem": rt["high_mem"],
+            "colab_runtime_url": rt["proxy_url"],
+            "colab_runtime_token": rt["proxy_token"],
+            "colab_token_expires_at": rt["proxy_token_expires_at"],
+            "colab_auto_stop_minutes": auto_stop_minutes,
+            "tags": ["Colab", rt["accelerator"]] + (["High-RAM"] if rt["high_mem"] else []),
+            "notes": f"Google Colab ({acc['email']})",
+            "occupancy_config": occ_off,
+        })
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"服务器名称 '{name}' 已存在")
+
+    # Best-effort refresh CCU balance
+    try:
+        ccu = await asyncio.to_thread(fetch_account_ccu, acc, _persist_colab_token_cb)
+        db.update_colab_account(int(acc["id"]), {
+            "current_balance": ccu["current_balance"],
+            "consumption_rate_hourly": ccu["consumption_rate_hourly"],
+            "assignments_count": ccu["assignments_count"],
+            "last_synced_at": time.time(),
+        })
+    except Exception:
+        pass
+
+    audit_web(
+        user,
+        "colab.provision",
+        target_type="server",
+        target_id=server["id"],
+        target_name=server["name"],
+        detail=f"account={acc['email']} gpu={rt['accelerator']} high_mem={rt['high_mem']}",
+        request=request,
+    )
+    full = db.get_server(int(server["id"]), include_password=True)
+    if full and os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+        async def _probe_once():
+            await asyncio.to_thread(poll_server, full)
+            await ws_manager.broadcast_state()
+        asyncio.create_task(_probe_once())
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "server": server}
+
+
+@api_router.post("/api/servers/{server_id}/colab/stop")
+async def stop_colab_server_api(
+    server_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from app.colab_manager import unassign_colab_runtime
+
+    srv = db.get_server(server_id, include_password=True)
+    if not srv or srv.get("provider") != "colab":
+        raise HTTPException(status_code=404, detail="非 Colab 客机或不存在")
+    ep = (srv.get("colab_endpoint") or "").strip()
+    acc = db.get_colab_account(int(srv["colab_account_id"]), include_secrets=True) if srv.get("colab_account_id") else None
+    if ep and acc:
+        try:
+            await asyncio.to_thread(unassign_colab_runtime, acc, ep, _persist_colab_token_cb)
+        except Exception as exc:
+            logger.warning("Colab unassign warning for %s: %s", srv["name"], exc)
+    ssh_manager.close_server(server_id)
+    updated = db.update_server(server_id, {
+        "status": "offline",
+        "colab_endpoint": "",
+        "colab_runtime_url": "",
+        "colab_runtime_token": "",
+        "last_error": "Colab 实例已手动停机释放",
+    })
+    audit_web(user, "colab.stop", target_type="server", target_id=server_id, target_name=srv["name"], request=request)
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "server": updated}
+
+
+@api_router.post("/api/servers/{server_id}/colab/start")
+async def start_colab_server_api(
+    server_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    from app.colab_manager import assign_colab_runtime
+
+    srv = db.get_server(server_id, include_password=True)
+    if not srv or srv.get("provider") != "colab":
+        raise HTTPException(status_code=404, detail="非 Colab 客机或不存在")
+    acc = db.get_colab_account(int(srv["colab_account_id"]), include_secrets=True) if srv.get("colab_account_id") else None
+    if not acc:
+        raise HTTPException(status_code=400, detail="关联的 Google 账号已不存在")
+    try:
+        rt = await asyncio.to_thread(
+            assign_colab_runtime,
+            acc,
+            srv.get("colab_accelerator") or "T4",
+            bool(srv.get("colab_high_mem")),
+            _persist_colab_token_cb,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"启动 Colab 实例失败: {exc}")
+    updated = db.update_server(server_id, {
+        "colab_endpoint": rt["endpoint"],
+        "colab_runtime_url": rt["proxy_url"],
+        "colab_runtime_token": rt["proxy_token"],
+        "colab_token_expires_at": rt["proxy_token_expires_at"],
+        "idle_since": time.time(),
+        "last_error": "",
+    })
+    audit_web(user, "colab.start", target_type="server", target_id=server_id, target_name=srv["name"], request=request)
+    full = db.get_server(server_id, include_password=True)
+    if full and os.environ.get("CLUSTERPILOT_DISABLE_BG_LOOPS", "0") != "1":
+        async def _probe_once():
+            await asyncio.to_thread(poll_server, full)
+            await ws_manager.broadcast_state()
+        asyncio.create_task(_probe_once())
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "server": updated}
+
+
 app.include_router(api_router)
 app.include_router(mcp_router)

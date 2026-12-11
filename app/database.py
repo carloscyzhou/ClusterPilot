@@ -211,6 +211,23 @@ def init_db() -> None:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS colab_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL DEFAULT '',
+                access_token_enc TEXT NOT NULL DEFAULT '',
+                refresh_token_enc TEXT NOT NULL DEFAULT '',
+                token_expires_at REAL NOT NULL DEFAULT 0,
+                proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL,
+                current_balance REAL NOT NULL DEFAULT 0,
+                consumption_rate_hourly REAL NOT NULL DEFAULT 0,
+                assignments_count INTEGER NOT NULL DEFAULT 0,
+                last_synced_at REAL,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
             """
         )
 
@@ -227,6 +244,15 @@ def init_db() -> None:
         _ensure_column(conn, "servers", "auth_type", "TEXT NOT NULL DEFAULT 'password'")
         _ensure_column(conn, "servers", "ssh_private_key_enc", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "servers", "ssh_key_passphrase_enc", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "provider", "TEXT NOT NULL DEFAULT 'ssh'")
+        _ensure_column(conn, "servers", "colab_account_id", "INTEGER REFERENCES colab_accounts(id) ON DELETE SET NULL")
+        _ensure_column(conn, "servers", "colab_endpoint", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "colab_accelerator", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "colab_high_mem", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "servers", "colab_runtime_url", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "colab_runtime_token_enc", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "colab_token_expires_at", "REAL")
+        _ensure_column(conn, "servers", "colab_auto_stop_minutes", "INTEGER NOT NULL DEFAULT 15")
         _ensure_column(conn, "proxies", "username", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "proxies", "password_enc", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "tasks", "estimated_duration_minutes", "INTEGER NOT NULL DEFAULT 60")
@@ -331,6 +357,14 @@ def _server_row_to_dict(
         "auth_type": (row["auth_type"] if "auth_type" in keys and row["auth_type"] else "password"),
         "has_ssh_key": bool(row["ssh_private_key_enc"]) if "ssh_private_key_enc" in keys else False,
         "has_ssh_passphrase": bool(row["ssh_key_passphrase_enc"]) if "ssh_key_passphrase_enc" in keys else False,
+        "provider": (row["provider"] if "provider" in keys and row["provider"] else "ssh"),
+        "colab_account_id": row["colab_account_id"] if "colab_account_id" in keys else None,
+        "colab_endpoint": row["colab_endpoint"] if "colab_endpoint" in keys else "",
+        "colab_accelerator": row["colab_accelerator"] if "colab_accelerator" in keys else "",
+        "colab_high_mem": bool(row["colab_high_mem"]) if "colab_high_mem" in keys else False,
+        "colab_runtime_url": row["colab_runtime_url"] if "colab_runtime_url" in keys else "",
+        "colab_token_expires_at": row["colab_token_expires_at"] if "colab_token_expires_at" in keys else None,
+        "colab_auto_stop_minutes": row["colab_auto_stop_minutes"] if "colab_auto_stop_minutes" in keys else 15,
         "sort_order": row["sort_order"] if "sort_order" in keys else 0,
         "proxy_id": proxy_id,
         "proxy_name": proxy_name,
@@ -345,6 +379,7 @@ def _server_row_to_dict(
         data["password"] = decrypt_secret(row["password_enc"]) if row["password_enc"] else ""
         data["ssh_private_key"] = decrypt_secret(row["ssh_private_key_enc"]) if ("ssh_private_key_enc" in keys and row["ssh_private_key_enc"]) else ""
         data["ssh_key_passphrase"] = decrypt_secret(row["ssh_key_passphrase_enc"]) if ("ssh_key_passphrase_enc" in keys and row["ssh_key_passphrase_enc"]) else ""
+        data["colab_runtime_token"] = decrypt_secret(row["colab_runtime_token_enc"]) if ("colab_runtime_token_enc" in keys and row["colab_runtime_token_enc"]) else ""
         data["proxy_password"] = proxy_password
     return data
 
@@ -781,7 +816,142 @@ def update_proxy(proxy_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, A
 def delete_proxy(proxy_id: int) -> bool:
     with db_session() as conn:
         conn.execute("UPDATE servers SET proxy_id = NULL, use_proxy = 0 WHERE proxy_id = ?", (proxy_id,))
+        conn.execute("UPDATE colab_accounts SET proxy_id = NULL WHERE proxy_id = ?", (proxy_id,))
         cur = conn.execute("DELETE FROM proxies WHERE id = ?", (proxy_id,))
+        return cur.rowcount > 0
+
+
+# ---------------- Google Colab Accounts ----------------
+
+def _colab_account_row_to_dict(
+    row: sqlite3.Row,
+    include_secrets: bool = False,
+    proxies_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    proxy_id = row["proxy_id"]
+    proxy_name = ""
+    proxy_url = ""
+    proxy_username = ""
+    proxy_password = ""
+    if proxy_id is not None and proxies_by_id and int(proxy_id) in proxies_by_id:
+        p = proxies_by_id[int(proxy_id)]
+        proxy_name = p["name"]
+        proxy_url = p["url"]
+        proxy_username = p.get("username") or ""
+        if include_secrets and p.get("password_enc"):
+            proxy_password = decrypt_secret(p["password_enc"])
+    data: Dict[str, Any] = {
+        "id": row["id"],
+        "email": row["email"],
+        "display_name": row["display_name"] or row["email"],
+        "proxy_id": proxy_id,
+        "proxy_name": proxy_name,
+        "proxy_url": proxy_url,
+        "proxy_username": proxy_username,
+        "current_balance": float(row["current_balance"] or 0.0),
+        "consumption_rate_hourly": float(row["consumption_rate_hourly"] or 0.0),
+        "assignments_count": int(row["assignments_count"] or 0),
+        "last_synced_at": row["last_synced_at"],
+        "last_error": row["last_error"] or "",
+        "token_expires_at": float(row["token_expires_at"] or 0.0),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if include_secrets:
+        data["access_token"] = decrypt_secret(row["access_token_enc"]) if row["access_token_enc"] else ""
+        data["refresh_token"] = decrypt_secret(row["refresh_token_enc"]) if row["refresh_token_enc"] else ""
+        data["proxy_password"] = proxy_password
+    return data
+
+
+def list_colab_accounts(include_secrets: bool = False) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        pmap = _proxies_map_conn(conn)
+        rows = conn.execute("SELECT * FROM colab_accounts ORDER BY id ASC").fetchall()
+        return [_colab_account_row_to_dict(r, include_secrets=include_secrets, proxies_by_id=pmap) for r in rows]
+
+
+def get_colab_account(account_id: int, include_secrets: bool = False) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_accounts WHERE id = ?", (account_id,)).fetchone()
+        if not row:
+            return None
+        pmap = _proxies_map_conn(conn)
+        return _colab_account_row_to_dict(row, include_secrets=include_secrets, proxies_by_id=pmap)
+
+
+def upsert_colab_account(data: Dict[str, Any]) -> Dict[str, Any]:
+    now = _now()
+    email = str(data["email"]).strip().lower()
+    display_name = str(data.get("display_name") or email).strip()
+    at_enc = encrypt_secret(data.get("access_token") or "") if data.get("access_token") else ""
+    rt_enc = encrypt_secret(data.get("refresh_token") or "") if data.get("refresh_token") else ""
+    exp = float(data.get("token_expires_at") or 0.0)
+    proxy_id = int(data["proxy_id"]) if data.get("proxy_id") else None
+
+    with db_session() as conn:
+        existing = conn.execute("SELECT * FROM colab_accounts WHERE lower(email) = ?", (email,)).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE colab_accounts
+                SET display_name = ?, access_token_enc = ?,
+                    refresh_token_enc = CASE WHEN ? != '' THEN ? ELSE refresh_token_enc END,
+                    token_expires_at = ?, proxy_id = ?, last_error = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (display_name, at_enc, rt_enc, rt_enc, exp, proxy_id, now, existing["id"]),
+            )
+            aid = existing["id"]
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO colab_accounts (
+                    email, display_name, access_token_enc, refresh_token_enc,
+                    token_expires_at, proxy_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (email, display_name, at_enc, rt_enc, exp, proxy_id, now, now),
+            )
+            aid = cur.lastrowid
+        pmap = _proxies_map_conn(conn)
+        row = conn.execute("SELECT * FROM colab_accounts WHERE id = ?", (aid,)).fetchone()
+        return _colab_account_row_to_dict(row, proxies_by_id=pmap)
+
+
+def update_colab_account(account_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields: List[str] = []
+    values: List[Any] = []
+    for k in ("display_name", "token_expires_at", "current_balance", "consumption_rate_hourly", "assignments_count", "last_synced_at", "last_error"):
+        if k in updates:
+            fields.append(f"{k} = ?")
+            values.append(updates[k])
+    if "access_token" in updates and updates["access_token"]:
+        fields.append("access_token_enc = ?")
+        values.append(encrypt_secret(updates["access_token"]))
+    if "refresh_token" in updates and updates["refresh_token"]:
+        fields.append("refresh_token_enc = ?")
+        values.append(encrypt_secret(updates["refresh_token"]))
+    if updates.get("clear_proxy"):
+        fields.append("proxy_id = NULL")
+    elif "proxy_id" in updates:
+        fields.append("proxy_id = ?")
+        values.append(int(updates["proxy_id"]) if updates["proxy_id"] else None)
+    if not fields:
+        return get_colab_account(account_id)
+    fields.append("updated_at = ?")
+    values.append(_now())
+    values.append(account_id)
+    with db_session() as conn:
+        conn.execute(f"UPDATE colab_accounts SET {', '.join(fields)} WHERE id = ?", values)
+        pmap = _proxies_map_conn(conn)
+        row = conn.execute("SELECT * FROM colab_accounts WHERE id = ?", (account_id,)).fetchone()
+        return _colab_account_row_to_dict(row, proxies_by_id=pmap) if row else None
+
+
+def delete_colab_account(account_id: int) -> bool:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM colab_accounts WHERE id = ?", (account_id,))
         return cur.rowcount > 0
 
 
@@ -803,6 +973,8 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
     pw_raw = data.get("password") or ""
     key_raw = (data.get("ssh_private_key") or "").strip()
     passphrase_raw = data.get("ssh_key_passphrase") or ""
+    provider = "colab" if str(data.get("provider") or "ssh").lower() == "colab" else "ssh"
+    colab_rt_tok = (data.get("colab_runtime_token") or "").strip()
 
     with db_session() as conn:
         max_ord = conn.execute("SELECT COALESCE(MAX(sort_order), -1) AS m FROM servers").fetchone()["m"]
@@ -814,8 +986,11 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
                 max_concurrent_tasks, release_at, release_buffer_minutes,
                 tags_json, notes, occupancy_config_json, sort_order,
                 proxy_id, use_proxy, proxy_url,
+                provider, colab_account_id, colab_endpoint, colab_accelerator,
+                colab_high_mem, colab_runtime_url, colab_runtime_token_enc,
+                colab_token_expires_at, colab_auto_stop_minutes,
                 idle_since, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
@@ -837,6 +1012,15 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
                 int(proxy_id) if proxy_id is not None else None,
                 1 if use_proxy else 0,
                 (data.get("proxy_url") or "").strip(),
+                provider,
+                int(data["colab_account_id"]) if data.get("colab_account_id") else None,
+                (data.get("colab_endpoint") or "").strip(),
+                (data.get("colab_accelerator") or "").strip(),
+                1 if data.get("colab_high_mem") else 0,
+                (data.get("colab_runtime_url") or "").strip(),
+                encrypt_secret(colab_rt_tok) if colab_rt_tok else "",
+                data.get("colab_token_expires_at"),
+                int(data.get("colab_auto_stop_minutes", 15)),
                 now,
                 now,
                 now,
@@ -901,6 +1085,11 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
         "ssh_fingerprint": "ssh_fingerprint",
         "proxy_url": "proxy_url",
         "idle_since": "idle_since",
+        "colab_endpoint": "colab_endpoint",
+        "colab_accelerator": "colab_accelerator",
+        "colab_runtime_url": "colab_runtime_url",
+        "colab_token_expires_at": "colab_token_expires_at",
+        "colab_auto_stop_minutes": "colab_auto_stop_minutes",
     }
     for k, col in mapping.items():
         if k in updates:
@@ -934,6 +1123,13 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
     if "ssh_private_key" in updates and (updates["ssh_private_key"] or "").strip():
         fields.append("ssh_private_key_enc = ?")
         values.append(encrypt_secret(updates["ssh_private_key"].strip()))
+    if "colab_runtime_token" in updates:
+        tok_v = (updates["colab_runtime_token"] or "").strip()
+        fields.append("colab_runtime_token_enc = ?")
+        values.append(encrypt_secret(tok_v) if tok_v else "")
+    if "colab_high_mem" in updates:
+        fields.append("colab_high_mem = ?")
+        values.append(1 if updates["colab_high_mem"] else 0)
     if updates.get("clear_ssh_passphrase"):
         fields.append("ssh_key_passphrase_enc = ''")
     elif "ssh_key_passphrase" in updates and updates["ssh_key_passphrase"]:

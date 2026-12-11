@@ -386,6 +386,11 @@ class SSHManager:
         self._clients: Dict[int, Tuple[paramiko.SSHClient, str]] = {}
 
     def _conn_fingerprint(self, server: Dict[str, Any]) -> str:
+        provider = str(server.get("provider") or "ssh").lower()
+        if provider == "colab":
+            ep = (server.get("colab_endpoint") or "").strip()
+            rt_url = (server.get("colab_runtime_url") or "").strip()
+            return f"colab:{ep}:{rt_url}:{server.get('proxy_id') or 0}"
         auth_type = str(server.get("auth_type") or "password").lower()
         pw = server.get("password", "") or ""
         key_txt = server.get("ssh_private_key", "") or ""
@@ -403,6 +408,73 @@ class SSHManager:
         # Always accept & refresh host key on every connect (supports multiple workers sharing the same IP/jump host)
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         connect_sock = None
+        provider = str(server.get("provider") or "ssh").lower()
+
+        if provider == "colab":
+            from app import database as db
+            from app.colab_manager import open_colab_ssh_socket, pubkey_from_private_pem, refresh_runtime_proxy_info
+
+            ep = (server.get("colab_endpoint") or "").strip()
+            if not ep:
+                raise RuntimeError("Colab 实例未启动")
+            rt_url = (server.get("colab_runtime_url") or "").strip()
+            rt_tok = (server.get("colab_runtime_token") or "").strip()
+            rt_exp = float(server.get("colab_token_expires_at") or 0)
+            acc = db.get_colab_account(int(server["colab_account_id"]), include_secrets=True) if server.get("colab_account_id") else None
+            if (not rt_url or not rt_tok or rt_exp < time.time() + 60) and acc:
+                def _persist_acc(aid: int, tok: str, exp: float):
+                    db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+                refreshed = refresh_runtime_proxy_info(acc, ep, persist_cb=_persist_acc)
+                if refreshed:
+                    rt_url = refreshed["proxy_url"]
+                    rt_tok = refreshed["proxy_token"]
+                    rt_exp = refreshed["proxy_token_expires_at"]
+                    db.update_server(int(server["id"]), {
+                        "colab_runtime_url": rt_url,
+                        "colab_runtime_token": rt_tok,
+                        "colab_token_expires_at": rt_exp,
+                    })
+            if not rt_url or not rt_tok:
+                raise RuntimeError("Colab 运行时令牌已失效，请重新启动实例")
+
+            pkey = load_private_key(server.get("ssh_private_key", ""), server.get("ssh_key_passphrase", ""))
+            pubkey = pubkey_from_private_pem(server.get("ssh_private_key", ""), server.get("ssh_key_passphrase", ""))
+            p_url = (server.get("proxy_url") or (acc.get("proxy_url") if acc else "") or "").strip()
+            p_user = (server.get("proxy_username") or (acc.get("proxy_username") if acc else "") or "").strip()
+            p_pw = server.get("proxy_password") or (acc.get("proxy_password") if acc else "") or ""
+            connect_sock = open_colab_ssh_socket(
+                rt_url,
+                rt_tok,
+                pubkey,
+                proxy_url=p_url,
+                proxy_username=p_user,
+                proxy_password=p_pw,
+                timeout=SSH_TIMEOUT,
+            )
+            try:
+                client.connect(
+                    hostname="colab-runtime",
+                    port=22,
+                    username=server.get("username") or "root",
+                    pkey=pkey,
+                    sock=connect_sock,
+                    timeout=SSH_TIMEOUT,
+                    auth_timeout=SSH_TIMEOUT,
+                    banner_timeout=SSH_TIMEOUT,
+                    allow_agent=False,
+                    look_for_keys=False,
+                )
+            except Exception:
+                try:
+                    connect_sock.close()
+                except Exception:
+                    pass
+                raise
+            transport = client.get_transport()
+            if transport:
+                transport.set_keepalive(25)
+            return client
+
         if server.get("use_proxy") or server.get("proxy_id"):
             proxy_url = (
                 (server.get("proxy_url") or "").strip()

@@ -824,6 +824,10 @@ def cleanup_task_files(task: Dict[str, Any], clean_remote: bool = True) -> None:
 def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
     """Poll one server's system metrics, update running tasks, and reconcile idle occupancy."""
     sid = int(server["id"])
+    if str(server.get("provider") or "ssh").lower() == "colab" and not (server.get("colab_endpoint") or "").strip():
+        if server.get("status") != "offline" or (server.get("last_error") or "") != "Colab 实例已停机（按需点击开机）":
+            db.update_server(sid, {"status": "offline", "last_error": "Colab 实例已停机（按需点击开机）"})
+        return db.get_server(sid) or server
     try:
         try:
             metrics = ssh_manager.probe_system_metrics(server)
@@ -919,9 +923,36 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
                 ensure_worker_environment(fresh_server, auto_install=True)
                 fresh_server = db.get_server(sid, include_password=True)
 
-            # Reconcile idle occupancy program
+            # Reconcile idle occupancy program (never run occupancy on Colab to avoid burning Compute Units)
             if fresh_server:
-                reconcile_server_occupancy(fresh_server)
+                if str(fresh_server.get("provider") or "ssh").lower() == "colab":
+                    auto_stop_min = int(fresh_server.get("colab_auto_stop_minutes") or 0)
+                    active_cnt = len(db.list_active_tasks_on_server(sid))
+                    if active_cnt > 0:
+                        db.update_server(sid, {"idle_since": now})
+                    elif auto_stop_min > 0:
+                        idle_since = float(fresh_server.get("idle_since") or now)
+                        if (now - idle_since) >= auto_stop_min * 60:
+                            ep = (fresh_server.get("colab_endpoint") or "").strip()
+                            acc_id = fresh_server.get("colab_account_id")
+                            if ep and acc_id:
+                                acc = db.get_colab_account(int(acc_id), include_secrets=True)
+                                if acc:
+                                    from app.colab_manager import unassign_colab_runtime
+                                    def _persist_acc(aid: int, tok: str, exp: float):
+                                        db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+                                    unassign_colab_runtime(acc, ep, persist_cb=_persist_acc)
+                                    ssh_manager.close_server(sid)
+                                    db.update_server(sid, {
+                                        "status": "offline",
+                                        "colab_endpoint": "",
+                                        "colab_runtime_url": "",
+                                        "colab_runtime_token": "",
+                                        "last_error": f"空闲超过 {auto_stop_min} 分钟已自动停机省算力",
+                                    })
+                                    logger.info("Auto-stopped idle Colab server %s after %sm", fresh_server.get("name"), auto_stop_min)
+                else:
+                    reconcile_server_occupancy(fresh_server)
         except Exception as sub_exc:
             logger.warning("Post-metrics reconcile error on server %s: %s", server.get("name"), sub_exc)
 

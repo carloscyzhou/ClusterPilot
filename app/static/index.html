@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261211a" />
+  <link rel="stylesheet" href="static/styles.css?v=20261211b" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -161,6 +161,7 @@
           <h1 class="page-title">客机管理</h1>
         </div>
         <div class="header-actions">
+          <button class="btn" onclick="openColabModal()">Colab 算力</button>
           <button class="btn" onclick="openProxyModal()">代理管理</button>
           <button class="btn btn-primary" onclick="openServerModal()">+ 添加客机</button>
         </div>
@@ -950,6 +951,82 @@
     </div>
   </div>
 
+  <!-- Modal: Google Colab Multi-Account & Provisioning -->
+  <div class="modal-backdrop" id="colabModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="modal-title">Google Colab 算力与多账号管理</div>
+        <div class="action-row">
+          <button type="button" class="btn btn-sm" onclick="refreshAllColabAccounts()">刷新余额</button>
+          <button class="modal-close" onclick="closeModal('colabModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="task-section">
+          <div class="task-section-head">
+            <span class="task-section-title">已绑定 Google 账号与算力余额 (Compute Units)</span>
+          </div>
+          <div id="colabAccountsList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>
+
+          <div style="padding:10px 12px;background:#090e18;border:1px solid var(--border);border-radius:8px;">
+            <div style="font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text);">绑定新 Google 账号（支持多账号）</div>
+            <div class="form-grid" style="grid-template-columns:1fr auto;gap:8px;margin-bottom:8px;">
+              <select id="colabBindProxyId"></select>
+              <button type="button" class="btn btn-sm btn-primary" onclick="openColabOAuthPage()">1. 打开 Google 授权页</button>
+            </div>
+            <div class="form-grid" style="grid-template-columns:1fr auto;gap:8px;">
+              <input type="text" id="colabOAuthCode" class="mono" placeholder="2. 授权后复制浏览器地址栏完整 URL (http://localhost/?code=...) 粘贴到此处" />
+              <button type="button" class="btn btn-sm btn-success" onclick="submitColabBindAccount()">完成绑定</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="task-section" style="margin-bottom:0;">
+          <div class="task-section-head">
+            <span class="task-section-title">一键拉起 Colab 算力节点并接入集群</span>
+          </div>
+          <form id="colabProvisionForm" onsubmit="submitColabProvision(event)">
+            <div class="form-grid">
+              <div class="form-group">
+                <label>使用 Google 账号</label>
+                <select id="colabProvAccountId"></select>
+              </div>
+              <div class="form-group">
+                <label>GPU / TPU 规格</label>
+                <select id="colabProvAccel">
+                  <option value="T4">NVIDIA T4 (16GB)</option>
+                  <option value="L4">NVIDIA L4 (24GB)</option>
+                  <option value="A100">NVIDIA A100 (40GB)</option>
+                  <option value="H100">NVIDIA H100 (80GB)</option>
+                  <option value="G4">NVIDIA G4</option>
+                  <option value="V5E1">Google TPU v5e-1</option>
+                  <option value="V6E1">Google TPU v6e-1</option>
+                  <option value="NONE">纯 CPU 实例</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>客机名称（可选）</label>
+                <input type="text" id="colabProvName" placeholder="留空自动生成，如 colab-a100-01" />
+              </div>
+              <div class="form-group">
+                <label>空闲自动停机省算力（分钟，0=关闭）</label>
+                <input type="number" id="colabProvAutoStop" value="15" min="0" max="1440" />
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:8px;flex-wrap:wrap;">
+              <label class="switch">
+                <input type="checkbox" id="colabProvHighMem" />
+                <span class="switch-track"></span>
+                <span>启用高内存机型 (--high-mem，适用于 CPU / T4 / A100)</span>
+              </label>
+              <button type="submit" class="btn btn-primary">立即开机并接入集群</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Unified Dangerous Action Confirmation -->
   <div class="modal-backdrop" id="confirmModal">
     <div class="modal">
@@ -970,6 +1047,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261211a"></script>
+  <script src="static/app.js?v=20261211b"></script>
 </body>
 </html>

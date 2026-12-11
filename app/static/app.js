@@ -2694,6 +2694,11 @@ function renderServersTable() {
         <td class="mono">${s.active_tasks || 0} 个运行中</td>
         <td>
           <div class="action-row">
+            ${s.provider === "colab"
+              ? (s.colab_endpoint
+                  ? `<button class="btn btn-xs btn-warning" onclick="stopColabServer(${s.id}, '${esc(s.name)}')">停机</button>`
+                  : `<button class="btn btn-xs btn-success" onclick="startColabServer(${s.id}, '${esc(s.name)}')">开机</button>`)
+              : ""}
             <button class="btn btn-xs btn-primary" onclick="openServerDetail(${s.id})">详情</button>
             <button class="btn btn-xs" onclick="openWebSsh(${s.id})">SSH</button>
             <button class="btn btn-xs" onclick="testServer(${s.id})">测试</button>
@@ -4120,6 +4125,185 @@ function initTaskCommandEditor() {
     }
   });
   syncTaskCommandHighlight();
+}
+
+/* ---------------- Google Colab Multi-Account & Provisioning ---------------- */
+async function loadColabAccounts() {
+  try {
+    const res = await api("/api/colab/accounts");
+    state.colabAccounts = res.accounts || [];
+  } catch {
+    state.colabAccounts = [];
+  }
+  renderColabModalContent();
+}
+
+function renderColabModalContent() {
+  const listEl = document.getElementById("colabAccountsList");
+  const provSel = document.getElementById("colabProvAccountId");
+  const bindProxySel = document.getElementById("colabBindProxyId");
+  const accounts = state.colabAccounts || [];
+  const proxies = state.proxies || [];
+
+  if (bindProxySel) {
+    const cur = bindProxySel.value;
+    bindProxySel.innerHTML =
+      `<option value="">直连 Google（不使用代理）</option>` +
+      proxies.map((p) => `<option value="${p.id}" ${String(cur) === String(p.id) ? "selected" : ""}>代理: ${esc(p.name)} (${esc(p.url)})</option>`).join("");
+  }
+
+  if (provSel) {
+    provSel.innerHTML =
+      `<option value="auto">自动择优（按余额最高账号）</option>` +
+      accounts.map((a) => `<option value="${a.id}">${esc(a.email)} (余额 ${Number(a.current_balance || 0).toFixed(1)} CU)</option>`).join("");
+  }
+
+  if (!listEl) return;
+  if (!accounts.length) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:10px;text-align:center;">暂未绑定 Google 账号，请先在下方完成 OAuth2 授权。</div>`;
+    return;
+  }
+  listEl.innerHTML = accounts
+    .map((a) => {
+      const bal = Number(a.current_balance || 0).toFixed(2);
+      const rate = Number(a.consumption_rate_hourly || 0).toFixed(2);
+      const cnt = Number(a.assignments_count || 0);
+      return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;background:#0c1322;border:1px solid var(--border);border-radius:8px;flex-wrap:wrap;">
+        <div style="min-width:0;">
+          <div style="font-weight:600;font-size:13px;">${esc(a.email)} ${a.proxy_name ? `<span class="badge badge-purple" style="margin-left:4px;">${esc(a.proxy_name)}</span>` : ""}</div>
+          <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
+            余额 <span style="color:#34d399;font-weight:600;">${bal} CU</span> · 速率 ${rate}/hr · 运行实例 ${cnt}
+            ${a.last_error ? ` · <span style="color:#f87171;">${esc(a.last_error)}</span>` : ""}
+          </div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn-xs" onclick="refreshColabAccount(${a.id})">刷新</button>
+          <button type="button" class="btn btn-xs btn-danger" onclick="deleteColabAccount(${a.id}, '${esc(a.email)}')">移除</button>
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+async function openColabModal() {
+  if (!state.proxies) await loadProxies();
+  await loadColabAccounts();
+  openModal("colabModal");
+}
+
+async function openColabOAuthPage() {
+  try {
+    const res = await api("/api/colab/oauth-url");
+    window.open(res.auth_url, "_blank", "noopener");
+    toast("已打开 Google 授权页，授权后请复制地址栏完整 URL 粘贴回来", "info");
+  } catch (err) {
+    toast(`获取授权链接失败: ${err.message}`, "error");
+  }
+}
+
+async function submitColabBindAccount() {
+  const codeOrUrl = (document.getElementById("colabOAuthCode").value || "").trim();
+  const proxyId = document.getElementById("colabBindProxyId").value || "";
+  if (!codeOrUrl) {
+    toast("请先粘贴 Google 回调 URL 或授权码", "error");
+    return;
+  }
+  try {
+    toast("正在验证 Google 授权并查询算力余额...");
+    const res = await api("/api/colab/accounts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code_or_url: codeOrUrl, proxy_id: proxyId ? Number(proxyId) : null }),
+    });
+    document.getElementById("colabOAuthCode").value = "";
+    toast(`已绑定 Google 账号: ${res.account.email}`, "success");
+    await loadColabAccounts();
+  } catch (err) {
+    toast(`绑定失败: ${err.message}`, "error");
+  }
+}
+
+async function refreshColabAccount(accountId) {
+  try {
+    await api(`/api/colab/accounts/${accountId}/refresh`, { method: "POST" });
+    toast("算力余额已刷新", "success");
+    await loadColabAccounts();
+  } catch (err) {
+    toast(`刷新失败: ${err.message}`, "error");
+  }
+}
+
+async function refreshAllColabAccounts() {
+  const accounts = state.colabAccounts || [];
+  for (const a of accounts) {
+    try {
+      await api(`/api/colab/accounts/${a.id}/refresh`, { method: "POST" });
+    } catch {}
+  }
+  await loadColabAccounts();
+  toast("已刷新全部 Colab 账号余额", "success");
+}
+
+async function deleteColabAccount(accountId, email) {
+  const ok = await confirmAction(`确定移除 Google Colab 账号「${email}」吗？`, "移除 Colab 账号", "移除");
+  if (!ok) return;
+  try {
+    await api(`/api/colab/accounts/${accountId}/delete`, { method: "POST" });
+    toast("已移除 Google 账号", "success");
+    await loadColabAccounts();
+  } catch (err) {
+    toast(`移除失败: ${err.message}`, "error");
+  }
+}
+
+async function submitColabProvision(e) {
+  e.preventDefault();
+  await withFormSubmit(e.target, async () => {
+    const payload = {
+      account_id: document.getElementById("colabProvAccountId").value || "auto",
+      accelerator: document.getElementById("colabProvAccel").value || "T4",
+      high_mem: document.getElementById("colabProvHighMem").checked,
+      name: (document.getElementById("colabProvName").value || "").trim(),
+      auto_stop_minutes: Number(document.getElementById("colabProvAutoStop").value || 15),
+    };
+    try {
+      toast("正在向 Google Colab 申请算力实例，请稍候...");
+      const res = await api("/api/colab/provision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast(`Colab 算力节点「${res.server.name}」已开机并接入集群`, "success");
+      closeModal("colabModal");
+      fetchStateViaHttp();
+    } catch (err) {
+      toast(`申请算力失败: ${err.message}`, "error");
+    }
+  });
+}
+
+async function stopColabServer(serverId, name) {
+  const ok = await confirmAction(`确定停机并释放 Colab 节点「${name}」吗？（释放后将停止扣除 Compute Units）`, "停机释放 Colab", "停机释放");
+  if (!ok) return;
+  try {
+    await api(`/api/servers/${serverId}/colab/stop`, { method: "POST" });
+    toast(`已释放 Colab 节点「${name}」`, "success");
+    fetchStateViaHttp();
+  } catch (err) {
+    toast(`停机失败: ${err.message}`, "error");
+  }
+}
+
+async function startColabServer(serverId, name) {
+  try {
+    toast(`正在重新拉起 Colab 节点「${name}」...`);
+    await api(`/api/servers/${serverId}/colab/start`, { method: "POST" });
+    toast(`Colab 节点「${name}」已开机，正在建立 SSH 连接...`, "success");
+    fetchStateViaHttp();
+  } catch (err) {
+    toast(`开机失败: ${err.message}`, "error");
+  }
 }
 
 /* ---------------- Init ---------------- */
