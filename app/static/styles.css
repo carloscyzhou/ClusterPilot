@@ -2387,3 +2387,39 @@ html.needs-auth .auth-overlay {
 #detailGpus {
   min-height: 112px;
 }
+
+/* Global dark scrollbars (eliminates bright white OS scrollbar tracks on Windows) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.26);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* Unified Confirm Modal */
+#confirmModal .modal {
+  width: min(440px, 92vw);
+  height: auto;
+  max-height: 90vh;
+}
+#confirmModal .modal-body {
+  padding: 18px 20px 22px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: #cbd5e1;
+}

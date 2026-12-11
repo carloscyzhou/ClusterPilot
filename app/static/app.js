@@ -304,11 +304,43 @@ function openModal(id) {
   document.getElementById(id).classList.add("open");
 }
 
+function stopLogPollTimer() {
+  if (state.logPollTimer) {
+    clearInterval(state.logPollTimer);
+    state.logPollTimer = null;
+  }
+}
+
+let _confirmResolver = null;
+function confirmAction({ title = "确认操作", message = "确定执行此操作吗？", confirmText = "确认", danger = true } = {}) {
+  return new Promise((resolve) => {
+    _confirmResolver = resolve;
+    document.getElementById("confirmModalTitle").textContent = title;
+    document.getElementById("confirmModalMessage").textContent = message;
+    const okBtn = document.getElementById("confirmModalOkBtn");
+    okBtn.textContent = confirmText;
+    okBtn.className = `btn btn-sm ${danger ? "btn-danger" : "btn-warning"}`;
+    openModal("confirmModal");
+  });
+}
+
+function resolveConfirmModal(ok) {
+  closeModal("confirmModal");
+  if (_confirmResolver) {
+    const fn = _confirmResolver;
+    _confirmResolver = null;
+    fn(!!ok);
+  }
+}
+
 function closeModal(id) {
   document.getElementById(id).classList.remove("open");
-  if (id === "logModal" && state.bootstrapLogTimer) {
-    clearInterval(state.bootstrapLogTimer);
-    state.bootstrapLogTimer = null;
+  if (id === "logModal") {
+    stopLogPollTimer();
+    if (state.bootstrapLogTimer) {
+      clearInterval(state.bootstrapLogTimer);
+      state.bootstrapLogTimer = null;
+    }
   }
 }
 
@@ -3011,16 +3043,31 @@ async function occAction(serverId, action) {
 }
 
 async function viewOccLogs(serverId, name) {
+  stopLogPollTimer();
   document.getElementById("logModalTitle").textContent = `空闲占用程序日志 - ${name}`;
-  document.getElementById("logModalMeta").innerHTML = "";
-  document.getElementById("logModalContent").textContent = "加载中...";
+  document.getElementById("logModalMeta").innerHTML = `<div style="display:flex;gap:10px;align-items:center;font-size:12px;color:#34d399;"><span>● 实时自动跟踪中</span></div>`;
+  const pre = document.getElementById("logModalContent");
+  pre.textContent = "加载中...";
   openModal("logModal");
-  try {
-    const res = await api(`/api/servers/${serverId}/occupancy/logs?lines=150`);
-    document.getElementById("logModalContent").textContent = res.logs || "(暂无日志)";
-  } catch (err) {
-    document.getElementById("logModalContent").textContent = `获取失败: ${err.message}`;
-  }
+
+  const pull = async (forceBottom) => {
+    const nearBottom = forceBottom || (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 60);
+    try {
+      const res = await api(`/api/servers/${serverId}/occupancy/logs?lines=250`);
+      pre.textContent = res.logs || "(暂无日志)";
+      if (nearBottom) pre.scrollTop = pre.scrollHeight;
+    } catch (err) {
+      if (forceBottom) pre.textContent = `获取失败: ${err.message}`;
+    }
+  };
+  await pull(true);
+  state.logPollTimer = setInterval(() => {
+    if (!document.getElementById("logModal").classList.contains("open")) {
+      stopLogPollTimer();
+      return;
+    }
+    pull(false);
+  }, 2500);
 }
 
 /* ---------------- Server CRUD + SSH Command Auto-Parse ---------------- */
@@ -3739,6 +3786,33 @@ async function submitTaskForm(e) {
 }
 
 async function controlTask(id, action) {
+  const t = state.tasks.find((x) => x.id === id);
+  const label = t ? `#${t.id} ${t.name}` : `#${id}`;
+  if (action === "pause") {
+    const ok = await confirmAction({
+      title: "确认暂停任务",
+      message: `确定暂停训练任务「${label}」吗？任务进程将挂起（SIGSTOP），显存不会被释放。`,
+      confirmText: "确认暂停",
+      danger: false,
+    });
+    if (!ok) return;
+  } else if (action === "stop") {
+    const ok = await confirmAction({
+      title: "确认停止任务",
+      message: `确定停止训练任务「${label}」吗？进程将被终止并释放 GPU/CPU 资源，未保存的训练进度可能丢失。`,
+      confirmText: "确认停止",
+      danger: true,
+    });
+    if (!ok) return;
+  } else if (action === "restart") {
+    const ok = await confirmAction({
+      title: "确认重启任务",
+      message: `确定重启训练任务「${label}」吗？当前进程将被终止并重新加入调度队列。`,
+      confirmText: "确认重启",
+      danger: true,
+    });
+    if (!ok) return;
+  }
   try {
     const res = await api(`/api/tasks/${id}/control`, {
       method: "POST",
@@ -3752,7 +3826,13 @@ async function controlTask(id, action) {
 }
 
 async function deleteTask(id, name) {
-  if (!confirm(`确定删除任务「#${id} ${name}」吗？（运行中的任务会被停止）`)) return;
+  const ok = await confirmAction({
+    title: "确认删除任务",
+    message: `确定删除训练任务「#${id} ${name}」吗？（运行中的任务会被立即停止，任务记录将无法恢复）`,
+    confirmText: "确认删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api(`/api/tasks/${id}/delete`, { method: "POST" });
     toast("任务已删除", "success");
@@ -3763,28 +3843,55 @@ async function deleteTask(id, name) {
 }
 
 async function openTaskLogs(taskId) {
-  const t = state.tasks.find((x) => x.id === taskId);
-  document.getElementById("logModalTitle").textContent = t ? `任务输出与日志 - #${t.id} ${t.name}` : `任务 #${taskId}`;
-  const ru = (t && t.resource_usage) || {};
-  document.getElementById("logModalMeta").innerHTML = t
-    ? `<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;">
-        ${badgeHtml(t.status)}
-        <span>提交人: <strong>${esc(t.created_by_username || "-")}</strong></span>
-        <span>客机: <strong>${esc(t.server_name || "-")}</strong></span>
-        <span>GPU: <strong class="mono">${esc(t.allocated_gpus || "CPU")}</strong></span>
-        ${t.remote_dir ? `<span>输出目录: <strong class="mono">${esc(t.remote_dir)}</strong></span>` : ""}
-        ${t.exit_code !== null && t.exit_code !== undefined ? `<span>退出码: <strong class="mono">${t.exit_code}</strong></span>` : ""}
-        ${["running", "paused"].includes(t.status) ? `<span>CPU: <strong>${ru.cpu_percent ?? 0}%</strong> · 内存: <strong>${ru.rss_mb ?? 0}MB</strong> · 显存: <strong>${ru.gpu_mem_mb ?? 0}MB</strong></span>` : ""}
-        <button class="btn btn-xs" style="margin-left:auto;" onclick="openTaskLogs(${taskId})">刷新输出</button>
-      </div>`
-    : "";
-  document.getElementById("logModalContent").textContent = "加载中...";
+  stopLogPollTimer();
+  const pre = document.getElementById("logModalContent");
+  const renderMeta = () => {
+    const t = state.tasks.find((x) => x.id === taskId);
+    document.getElementById("logModalTitle").textContent = t ? `任务输出与日志 - #${t.id} ${t.name}` : `任务 #${taskId}`;
+    const ru = (t && t.resource_usage) || {};
+    const isLive = t && ["running", "paused", "uploading", "queued"].includes(t.status);
+    document.getElementById("logModalMeta").innerHTML = t
+      ? `<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;">
+          ${badgeHtml(t.status)}
+          <span>提交人: <strong>${esc(t.created_by_username || "-")}</strong></span>
+          <span>客机: <strong>${esc(t.server_name || "-")}</strong></span>
+          <span>GPU: <strong class="mono">${esc(t.allocated_gpus || "CPU")}</strong></span>
+          ${t.remote_dir ? `<span>输出目录: <strong class="mono">${esc(t.remote_dir)}</strong></span>` : ""}
+          ${t.exit_code !== null && t.exit_code !== undefined ? `<span>退出码: <strong class="mono">${t.exit_code}</strong></span>` : ""}
+          ${["running", "paused"].includes(t.status) ? `<span>CPU: <strong>${ru.cpu_percent ?? 0}%</strong> · 内存: <strong>${ru.rss_mb ?? 0}MB</strong> · 显存: <strong>${ru.gpu_mem_mb ?? 0}MB</strong></span>` : ""}
+          ${isLive ? `<span style="margin-left:auto;color:#34d399;">● 实时跟踪中</span>` : ""}
+        </div>`
+      : "";
+    return isLive;
+  };
+
+  renderMeta();
+  pre.textContent = "加载中...";
   openModal("logModal");
-  try {
-    const res = await api(`/api/tasks/${taskId}/logs?lines=250`);
-    document.getElementById("logModalContent").textContent = res.logs || "(暂无输出)";
-  } catch (err) {
-    document.getElementById("logModalContent").textContent = `获取失败: ${err.message}`;
+
+  const pull = async (forceBottom) => {
+    const nearBottom = forceBottom || (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 60);
+    try {
+      const res = await api(`/api/tasks/${taskId}/logs?lines=300`);
+      pre.textContent = res.logs || "(暂无输出)";
+      if (nearBottom) pre.scrollTop = pre.scrollHeight;
+    } catch (err) {
+      if (forceBottom) pre.textContent = `获取失败: ${err.message}`;
+    }
+  };
+
+  const isLiveNow = renderMeta();
+  await pull(true);
+  if (isLiveNow) {
+    state.logPollTimer = setInterval(async () => {
+      if (!document.getElementById("logModal").classList.contains("open")) {
+        stopLogPollTimer();
+        return;
+      }
+      const stillLive = renderMeta();
+      await pull(false);
+      if (!stillLive) stopLogPollTimer();
+    }, 2500);
   }
 }
 

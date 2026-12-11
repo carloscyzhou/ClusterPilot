@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261210f" />
+  <link rel="stylesheet" href="static/styles.css?v=20261211a" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -950,11 +950,26 @@
     </div>
   </div>
 
+  <!-- Modal: Unified Dangerous Action Confirmation -->
+  <div class="modal-backdrop" id="confirmModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title" id="confirmModalTitle">确认操作</div>
+        <div class="action-row">
+          <button type="button" class="btn btn-sm" id="confirmModalCancelBtn" onclick="resolveConfirmModal(false)">取消</button>
+          <button type="button" class="btn btn-sm btn-danger" id="confirmModalOkBtn" onclick="resolveConfirmModal(true)">确认</button>
+          <button class="modal-close" onclick="resolveConfirmModal(false)" title="关闭">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body" id="confirmModalMessage"></div>
+    </div>
+  </div>
+
   <div class="ssh-picker-menu" id="sshPickerMenu"></div>
   <div class="global-loading-bar" id="globalLoadingBar"></div>
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261210f"></script>
+  <script src="static/app.js?v=20261211a"></script>
 </body>
 </html>
