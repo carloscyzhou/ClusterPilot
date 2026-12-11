@@ -1511,6 +1511,7 @@ async def bind_colab_account_api(
     from app.colab_manager import exchange_oauth_code, fetch_account_ccu
 
     code_or_url = str(payload.get("code_or_url") or "").strip()
+    code_verifier = str(payload.get("code_verifier") or "").strip()
     proxy_id = int(payload["proxy_id"]) if payload.get("proxy_id") else None
     proxy_url = ""
     proxy_username = ""
@@ -1528,6 +1529,7 @@ async def bind_colab_account_api(
             proxy_url,
             proxy_username,
             proxy_password,
+            code_verifier,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))

@@ -4238,6 +4238,7 @@ async function openColabModal() {
 async function openColabOAuthPage() {
   try {
     const res = await api("/api/colab/oauth-url");
+    state.colabCodeVerifier = res.code_verifier || "";
     window.open(res.auth_url, "_blank", "noopener");
     toast("已打开 Google 授权页，授权后请复制页面显示的授权码粘贴回来", "info");
   } catch (err) {
@@ -4257,9 +4258,14 @@ async function submitColabBindAccount() {
     const res = await api("/api/colab/accounts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code_or_url: codeOrUrl, proxy_id: proxyId ? Number(proxyId) : null }),
+      body: JSON.stringify({
+        code_or_url: codeOrUrl,
+        code_verifier: state.colabCodeVerifier || "",
+        proxy_id: proxyId ? Number(proxyId) : null,
+      }),
     });
     document.getElementById("colabOAuthCode").value = "";
+    state.colabCodeVerifier = "";
     toast(`已绑定 Google 账号: ${res.account.email}`, "success");
     closeModal("colabModal");
     await loadColabAccounts();

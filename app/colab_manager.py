@@ -98,21 +98,28 @@ def _uuid_to_nbh(u: Optional[uuid.UUID] = None) -> str:
 
 
 def build_oauth_authorize_url(state_token: str = "") -> Dict[str, str]:
-    """Build Google OAuth2 authorization URL for binding a Colab account."""
+    """Build Google OAuth2 authorization URL with PKCE (required by Google's remote landing page)."""
     st = state_token or secrets.token_urlsafe(16)
+    code_verifier = secrets.token_urlsafe(64)
+    code_challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(code_verifier.encode("ascii")).digest()
+    ).decode("ascii").rstrip("=")
     params = {
         "client_id": COLAB_OAUTH_CLIENT_ID,
         "redirect_uri": COLAB_OAUTH_REDIRECT_URI,
         "response_type": "code",
         "scope": " ".join(COLAB_OAUTH_SCOPES),
         "access_type": "offline",
-        "prompt": "consent select_account",
+        "prompt": "consent",
         "token_usage": "remote",
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
         "state": st,
     }
     return {
         "auth_url": f"{COLAB_OAUTH_AUTH_URI}?{urlencode(params)}",
         "state": st,
+        "code_verifier": code_verifier,
         "redirect_uri": COLAB_OAUTH_REDIRECT_URI,
     }
 
@@ -139,25 +146,26 @@ def exchange_oauth_code(
     proxy_url: str = "",
     proxy_username: str = "",
     proxy_password: str = "",
+    code_verifier: str = "",
 ) -> Dict[str, Any]:
-    """Exchange OAuth2 authorization code for access_token, refresh_token, and Google email."""
+    """Exchange OAuth2 authorization code (with PKCE code_verifier) for tokens and Google email."""
     raw = (code_or_url or "").strip()
     redirect_uri = COLAB_OAUTH_REDIRECT_URI
     if raw.startswith("http://localhost"):
         parsed = urlparse(raw)
         redirect_uri = f"{parsed.scheme}://{parsed.netloc}"
     code = extract_oauth_code(raw)
+    form_data: Dict[str, str] = {
+        "code": code,
+        "client_id": COLAB_OAUTH_CLIENT_ID,
+        "client_secret": COLAB_OAUTH_CLIENT_SECRET,
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+    }
+    if code_verifier:
+        form_data["code_verifier"] = code_verifier
     with _http_client(proxy_url, proxy_username, proxy_password, timeout=25.0) as client:
-        resp = client.post(
-            COLAB_OAUTH_TOKEN_URI,
-            data={
-                "code": code,
-                "client_id": COLAB_OAUTH_CLIENT_ID,
-                "client_secret": COLAB_OAUTH_CLIENT_SECRET,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            },
-        )
+        resp = client.post(COLAB_OAUTH_TOKEN_URI, data=form_data)
         if resp.status_code >= 400:
             raise RuntimeError(f"换取 Google Token 失败 (HTTP {resp.status_code}): {resp.text[:300]}")
         tok = resp.json()
