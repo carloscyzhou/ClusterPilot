@@ -741,10 +741,10 @@ def set_default_occupancy_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 # ---------------- Network Proxies ----------------
 
-def _proxy_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+def _proxy_row_to_dict(row: sqlite3.Row, include_password: bool = False) -> Dict[str, Any]:
     keys = row.keys()
     pw_enc = row["password_enc"] if "password_enc" in keys else ""
-    return {
+    data: Dict[str, Any] = {
         "id": row["id"],
         "name": row["name"],
         "url": row["url"],
@@ -754,6 +754,9 @@ def _proxy_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    if include_password:
+        data["password"] = decrypt_secret(pw_enc) if pw_enc else ""
+    return data
 
 
 def _proxies_map_conn(conn: sqlite3.Connection) -> Dict[int, Dict[str, Any]]:
@@ -767,10 +770,10 @@ def list_proxies() -> List[Dict[str, Any]]:
         return [_proxy_row_to_dict(r) for r in rows]
 
 
-def get_proxy(proxy_id: int) -> Optional[Dict[str, Any]]:
+def get_proxy(proxy_id: int, include_password: bool = False) -> Optional[Dict[str, Any]]:
     with db_session() as conn:
         row = conn.execute("SELECT * FROM proxies WHERE id = ?", (proxy_id,)).fetchone()
-        return _proxy_row_to_dict(row) if row else None
+        return _proxy_row_to_dict(row, include_password=include_password) if row else None
 
 
 def create_proxy(data: Dict[str, Any]) -> Dict[str, Any]:
