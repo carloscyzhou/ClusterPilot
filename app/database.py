@@ -258,6 +258,10 @@ def init_db() -> None:
         _ensure_column(conn, "tasks", "estimated_duration_minutes", "INTEGER NOT NULL DEFAULT 60")
         _ensure_column(conn, "tasks", "created_by_user_id", "INTEGER")
         _ensure_column(conn, "tasks", "created_by_username", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "tasks", "colab_account_id", "INTEGER")
+        _ensure_column(conn, "tasks", "colab_accelerator", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "tasks", "colab_high_mem", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "tasks", "colab_auto_stop_minutes", "INTEGER NOT NULL DEFAULT 15")
 
         # Recover any servers left in 'checking' state across server restarts
         conn.execute("UPDATE servers SET env_status = 'pending' WHERE env_status = 'checking'")
@@ -385,6 +389,7 @@ def _server_row_to_dict(
 
 
 def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "name": row["name"],
@@ -392,6 +397,10 @@ def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "assign_mode": row["assign_mode"],
         "server_id": row["server_id"],
         "assigned_server_id": row["assigned_server_id"],
+        "colab_account_id": row["colab_account_id"] if "colab_account_id" in keys else None,
+        "colab_accelerator": row["colab_accelerator"] if "colab_accelerator" in keys else "",
+        "colab_high_mem": bool(row["colab_high_mem"]) if "colab_high_mem" in keys else False,
+        "colab_auto_stop_minutes": row["colab_auto_stop_minutes"] if "colab_auto_stop_minutes" in keys else 15,
         "gpu_count": row["gpu_count"],
         "min_gpu_mem_mb": row["min_gpu_mem_mb"],
         "gpu_indices": row["gpu_indices"],
@@ -1219,12 +1228,13 @@ def create_task(data: Dict[str, Any]) -> Dict[str, Any]:
             """
             INSERT INTO tasks (
                 name, command, assign_mode, server_id, assigned_server_id,
+                colab_account_id, colab_accelerator, colab_high_mem, colab_auto_stop_minutes,
                 gpu_count, min_gpu_mem_mb, gpu_indices, cpu_cores,
                 estimated_duration_minutes, priority,
                 env_vars_json, upload_filename, upload_path, status, notes,
                 created_by_user_id, created_by_username,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
@@ -1232,6 +1242,10 @@ def create_task(data: Dict[str, Any]) -> Dict[str, Any]:
                 data.get("assign_mode", "auto"),
                 data.get("server_id"),
                 None,
+                int(data["colab_account_id"]) if data.get("colab_account_id") else None,
+                (data.get("colab_accelerator") or "").upper().strip(),
+                1 if data.get("colab_high_mem") else 0,
+                int(data.get("colab_auto_stop_minutes", 15)),
                 int(data.get("gpu_count", 1)),
                 int(data.get("min_gpu_mem_mb", 0)),
                 data.get("gpu_indices", ""),

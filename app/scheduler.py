@@ -614,6 +614,79 @@ def _compute_head_reservation(
     return best[1], best[2], best[3]
 
 
+def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Reuse an idle matching Colab server or provision a fresh one on demand for a colab-mode task."""
+    acc_spec = (task.get("colab_accelerator") or "T4").upper().strip()
+    high_mem = bool(task.get("colab_high_mem"))
+    req_acc_id = task.get("colab_account_id")
+    auto_stop = int(task.get("colab_auto_stop_minutes", 15))
+
+    # 1. Reuse an existing online idle Colab server with matching spec
+    for s in db.list_servers(include_password=True):
+        if s.get("provider") != "colab":
+            continue
+        if s.get("status") != "online" or not (s.get("colab_endpoint") or "").strip():
+            continue
+        if (s.get("colab_accelerator") or "").upper() != acc_spec:
+            continue
+        if req_acc_id and int(s.get("colab_account_id") or 0) != int(req_acc_id):
+            continue
+        if len(db.list_active_tasks_on_server(int(s["id"]))) == 0:
+            return s, ""
+
+    # 2. Pick Google Colab account (explicit or highest remaining Compute Units)
+    accounts = db.list_colab_accounts(include_secrets=True)
+    if not accounts:
+        return None, "不可满足：未绑定 Google Colab 账号，请先在「客机管理」下方绑定"
+    if req_acc_id:
+        acc = db.get_colab_account(int(req_acc_id), include_secrets=True)
+        if not acc:
+            return None, f"不可满足：指定的 Google 账号 ID {req_acc_id} 不存在"
+    else:
+        accounts.sort(key=lambda a: (float(a.get("current_balance") or 0), -int(a.get("assignments_count") or 0)), reverse=True)
+        acc = accounts[0]
+
+    from app.colab_manager import assign_colab_runtime
+    from app.models import OccupancyConfig
+    from app.ssh_manager import generate_ed25519_keypair
+
+    def _persist_acc(aid: int, tok: str, exp: float):
+        db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+
+    try:
+        rt = assign_colab_runtime(acc, acc_spec, high_mem, persist_cb=_persist_acc)
+    except Exception as exc:
+        return None, f"Colab 申请算力失败: {exc}"
+
+    name = f"colab-{acc_spec.lower()}-t{task['id']}-{int(time.time()) % 1000}"
+    kp = generate_ed25519_keypair(comment=name)
+    srv = db.create_server({
+        "name": name,
+        "host": "colab-runtime",
+        "port": 22,
+        "username": "root",
+        "auth_type": "key",
+        "ssh_private_key": kp["private_key"],
+        "work_dir": "/content/clusterpilot_tasks",
+        "proxy_id": acc.get("proxy_id"),
+        "use_proxy": bool(acc.get("proxy_id")),
+        "provider": "colab",
+        "colab_account_id": int(acc["id"]),
+        "colab_endpoint": rt["endpoint"],
+        "colab_accelerator": rt["accelerator"],
+        "colab_high_mem": rt["high_mem"],
+        "colab_runtime_url": rt["proxy_url"],
+        "colab_runtime_token": rt["proxy_token"],
+        "colab_token_expires_at": rt["proxy_token_expires_at"],
+        "colab_auto_stop_minutes": auto_stop,
+        "tags": ["Colab", rt["accelerator"]] + (["High-RAM"] if rt["high_mem"] else []),
+        "notes": f"任务 #{task['id']} 按需创建 ({acc['email']})",
+        "occupancy_config": OccupancyConfig(enabled=False).model_dump(),
+    })
+    full_srv = db.get_server(int(srv["id"]), include_password=True)
+    return full_srv, ""
+
+
 def dispatch_queued_tasks() -> int:
     """
     Schedule and launch queued tasks with:
@@ -643,6 +716,18 @@ def dispatch_queued_tasks() -> int:
     head_reservation: Optional[Tuple[int, set, Optional[float]]] = None
 
     for task in queued:
+        if task.get("assign_mode") == "colab":
+            colab_srv, err_msg = _provision_or_reuse_colab_server(task)
+            if not colab_srv:
+                if err_msg and task.get("error_message") != err_msg:
+                    db.update_task(int(task["id"]), {"error_message": err_msg})
+                continue
+            gpu_ids = [0] if (task.get("colab_accelerator") or "T4").upper() not in ("NONE", "V5E1", "V6E1") and int(task.get("gpu_count", 1)) > 0 else []
+            ok, _ = launch_task(task, colab_srv, gpu_ids)
+            if ok:
+                dispatched += 1
+            continue
+
         reserved_map: Optional[Dict[int, set]] = None
         if head_reservation is not None:
             res_sid, res_gpus, shadow_ts = head_reservation

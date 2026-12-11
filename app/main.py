@@ -1123,6 +1123,10 @@ async def create_task_with_upload(
     command: str = Form(...),
     assign_mode: str = Form("auto"),
     server_id: Optional[str] = Form(None),
+    colab_account_id: Optional[str] = Form(None),
+    colab_accelerator: str = Form("T4"),
+    colab_high_mem: bool = Form(False),
+    colab_auto_stop_minutes: int = Form(15),
     gpu_count: int = Form(1),
     min_gpu_mem_mb: int = Form(0),
     gpu_indices: str = Form(""),
@@ -1136,6 +1140,7 @@ async def create_task_with_upload(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     parsed_sid = int(server_id) if server_id and server_id.strip().isdigit() else None
+    parsed_colab_acc = int(colab_account_id) if colab_account_id and colab_account_id.strip().isdigit() else None
     if assign_mode == "manual":
         if not parsed_sid:
             raise HTTPException(status_code=400, detail="手动分配模式必须指定目标服务器")
@@ -1151,7 +1156,11 @@ async def create_task_with_upload(
         "name": name,
         "command": command,
         "assign_mode": assign_mode,
-        "server_id": parsed_sid,
+        "server_id": parsed_sid if assign_mode == "manual" else None,
+        "colab_account_id": parsed_colab_acc if assign_mode == "colab" else None,
+        "colab_accelerator": (colab_accelerator or "T4").upper().strip() if assign_mode == "colab" else "",
+        "colab_high_mem": bool(colab_high_mem) if assign_mode == "colab" else False,
+        "colab_auto_stop_minutes": max(0, min(1440, int(colab_auto_stop_minutes))) if assign_mode == "colab" else 15,
         "gpu_count": gpu_count,
         "min_gpu_mem_mb": min_gpu_mem_mb,
         "gpu_indices": gpu_indices,

@@ -85,8 +85,12 @@ class ProxyUpdate(BaseModel):
 class TaskCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     command: str = Field(..., min_length=1)
-    assign_mode: str = Field(default="auto", pattern="^(auto|manual)$")
+    assign_mode: str = Field(default="auto", pattern="^(auto|manual|colab)$")
     server_id: Optional[int] = None
+    colab_account_id: Optional[int] = None
+    colab_accelerator: str = Field(default="T4", max_length=32)
+    colab_high_mem: bool = False
+    colab_auto_stop_minutes: int = Field(default=15, ge=0, le=1440)
     gpu_count: int = Field(default=1, ge=0, le=32)
     min_gpu_mem_mb: int = Field(default=0, ge=0, le=1048576)
     gpu_indices: str = ""
@@ -101,7 +105,11 @@ class TaskCreate(BaseModel):
 class TaskUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     command: Optional[str] = Field(default=None, min_length=1)
-    assign_mode: Optional[str] = Field(default=None, pattern="^(auto|manual)$")
+    assign_mode: Optional[str] = Field(default=None, pattern="^(auto|manual|colab)$")
+    colab_account_id: Optional[int] = None
+    colab_accelerator: Optional[str] = Field(default=None, max_length=32)
+    colab_high_mem: Optional[bool] = None
+    colab_auto_stop_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
     server_id: Optional[int] = None
     gpu_count: Optional[int] = Field(default=None, ge=0, le=32)
     min_gpu_mem_mb: Optional[int] = Field(default=None, ge=0, le=1048576)

@@ -1517,7 +1517,9 @@ function switchView(view) {
   if (mTitle) mTitle.textContent = VIEW_TITLES[view] || "ClusterPilot";
   closeMobileSidebar();
 
-  if (view === "mcp") {
+  if (view === "servers") {
+    loadColabAccounts();
+  } else if (view === "mcp") {
     loadMcpInfo();
     loadMcpKeys();
   }
@@ -2735,6 +2737,8 @@ function renderTasks() {
       const modeBadge =
         t.assign_mode === "auto"
           ? `<span class="badge badge-cyan">自动</span>`
+          : t.assign_mode === "colab"
+          ? `<span class="badge badge-paused">Colab${t.colab_accelerator ? `·${esc(t.colab_accelerator)}` : ""}</span>`
           : `<span class="badge badge-purple">手动</span>`;
 
       const riskBadge = t.deadline_risk
@@ -3487,7 +3491,14 @@ function setTaskAssignMode(mode) {
   document.getElementById("taskAssignMode").value = mode;
   document.getElementById("segAutoBtn").classList.toggle("active", mode === "auto");
   document.getElementById("segManualBtn").classList.toggle("active", mode === "manual");
+  const colabBtn = document.getElementById("segColabBtn");
+  if (colabBtn) colabBtn.classList.toggle("active", mode === "colab");
   document.getElementById("taskServerGroup").style.display = mode === "manual" ? "flex" : "none";
+  const colabGroup = document.getElementById("taskColabGroup");
+  if (colabGroup) colabGroup.style.display = mode === "colab" ? "block" : "none";
+  if (mode === "colab" && (!state.colabAccounts || !state.colabAccounts.length)) {
+    loadColabAccounts();
+  }
 }
 
 function handleTaskFileSelect(existingName = "") {
@@ -3672,6 +3683,8 @@ function openTaskModal(taskId = null) {
   if (bulkInp) bulkInp.value = "";
   toggleTaskEnvBulk(false);
   populateServerSelect();
+  if (!state.colabAccounts) loadColabAccounts();
+  else populateTaskColabAccounts();
 
   if (taskId) {
     const t = state.tasks.find((x) => x.id === taskId);
@@ -3681,6 +3694,12 @@ function openTaskModal(taskId = null) {
     document.getElementById("taskCommand").value = t.command;
     setTaskAssignMode(t.assign_mode || "auto");
     populateServerSelect(t.server_id);
+    if (document.getElementById("taskColabAccountId")) {
+      populateTaskColabAccounts(t.colab_account_id || "");
+      document.getElementById("taskColabAccel").value = t.colab_accelerator || "T4";
+      document.getElementById("taskColabHighMem").checked = !!t.colab_high_mem;
+      document.getElementById("taskColabAutoStop").value = t.colab_auto_stop_minutes ?? 15;
+    }
     document.getElementById("taskEstMin").value = t.estimated_duration_minutes ?? 60;
     document.getElementById("taskGpuCount").value = t.gpu_count;
     document.getElementById("taskMinGpuMem").value = t.min_gpu_mem_mb;
@@ -3731,6 +3750,10 @@ async function submitTaskForm(e) {
             command: document.getElementById("taskCommand").value.trim(),
             assign_mode: assignMode,
             server_id: serverIdVal ? Number(serverIdVal) : null,
+            colab_account_id: assignMode === "colab" && document.getElementById("taskColabAccountId").value ? Number(document.getElementById("taskColabAccountId").value) : null,
+            colab_accelerator: assignMode === "colab" ? (document.getElementById("taskColabAccel").value || "T4") : "",
+            colab_high_mem: assignMode === "colab" ? document.getElementById("taskColabHighMem").checked : false,
+            colab_auto_stop_minutes: assignMode === "colab" ? Number(document.getElementById("taskColabAutoStop").value || 15) : 15,
             estimated_duration_minutes: Number(document.getElementById("taskEstMin").value || 0),
             gpu_count: Number(document.getElementById("taskGpuCount").value || 0),
             min_gpu_mem_mb: Number(document.getElementById("taskMinGpuMem").value || 0),
@@ -3764,6 +3787,13 @@ async function submitTaskForm(e) {
         fd.append("command", document.getElementById("taskCommand").value.trim());
         fd.append("assign_mode", assignMode);
         if (serverIdVal) fd.append("server_id", serverIdVal);
+        if (assignMode === "colab") {
+          const cAcc = document.getElementById("taskColabAccountId").value;
+          if (cAcc) fd.append("colab_account_id", cAcc);
+          fd.append("colab_accelerator", document.getElementById("taskColabAccel").value || "T4");
+          fd.append("colab_high_mem", document.getElementById("taskColabHighMem").checked ? "true" : "false");
+          fd.append("colab_auto_stop_minutes", document.getElementById("taskColabAutoStop").value || "15");
+        }
         fd.append("estimated_duration_minutes", document.getElementById("taskEstMin").value || "60");
         fd.append("gpu_count", document.getElementById("taskGpuCount").value || "1");
         fd.append("min_gpu_mem_mb", document.getElementById("taskMinGpuMem").value || "0");
@@ -4138,9 +4168,19 @@ async function loadColabAccounts() {
   renderColabModalContent();
 }
 
+function populateTaskColabAccounts(selectedId = "") {
+  const sel = document.getElementById("taskColabAccountId");
+  if (!sel) return;
+  const accounts = state.colabAccounts || [];
+  sel.innerHTML =
+    `<option value="">自动择优（按余额最高账号）</option>` +
+    accounts
+      .map((a) => `<option value="${a.id}" ${String(selectedId) === String(a.id) ? "selected" : ""}>${esc(a.email)} (剩 ${Number(a.current_balance || 0).toFixed(1)} CU)</option>`)
+      .join("");
+}
+
 function renderColabModalContent() {
-  const listEl = document.getElementById("colabAccountsList");
-  const provSel = document.getElementById("colabProvAccountId");
+  const tbody = document.getElementById("colabAccountsTableBody");
   const bindProxySel = document.getElementById("colabBindProxyId");
   const accounts = state.colabAccounts || [];
   const proxies = state.proxies || [];
@@ -4152,43 +4192,46 @@ function renderColabModalContent() {
       proxies.map((p) => `<option value="${p.id}" ${String(cur) === String(p.id) ? "selected" : ""}>代理: ${esc(p.name)} (${esc(p.url)})</option>`).join("");
   }
 
-  if (provSel) {
-    provSel.innerHTML =
-      `<option value="auto">自动择优（按余额最高账号）</option>` +
-      accounts.map((a) => `<option value="${a.id}">${esc(a.email)} (余额 ${Number(a.current_balance || 0).toFixed(1)} CU)</option>`).join("");
-  }
+  populateTaskColabAccounts();
 
-  if (!listEl) return;
+  if (!tbody) return;
   if (!accounts.length) {
-    listEl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:10px;text-align:center;">暂未绑定 Google 账号，请先在下方完成 OAuth2 授权。</div>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂未绑定 Google Colab 账号，点击右上角「+ 绑定 Google 账号」即可接入</td></tr>`;
     return;
   }
-  listEl.innerHTML = accounts
+  tbody.innerHTML = accounts
     .map((a) => {
       const bal = Number(a.current_balance || 0).toFixed(2);
       const rate = Number(a.consumption_rate_hourly || 0).toFixed(2);
       const cnt = Number(a.assignments_count || 0);
+      const synced = a.last_synced_at ? fmtTime(a.last_synced_at) : "-";
+      const balColor = Number(a.current_balance || 0) > 10 ? "#34d399" : Number(a.current_balance || 0) > 0 ? "#fbbf24" : "var(--text-muted)";
       return `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;background:#0c1322;border:1px solid var(--border);border-radius:8px;flex-wrap:wrap;">
-        <div style="min-width:0;">
-          <div style="font-weight:600;font-size:13px;">${esc(a.email)} ${a.proxy_name ? `<span class="badge badge-purple" style="margin-left:4px;">${esc(a.proxy_name)}</span>` : ""}</div>
-          <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
-            余额 <span style="color:#34d399;font-weight:600;">${bal} CU</span> · 速率 ${rate}/hr · 运行实例 ${cnt}
-            ${a.last_error ? ` · <span style="color:#f87171;">${esc(a.last_error)}</span>` : ""}
+      <tr>
+        <td>
+          <div style="font-weight:600;">${esc(a.email)}</div>
+          ${a.last_error ? `<div style="font-size:11px;color:#f87171;" class="truncate" data-full="${esc(a.last_error)}">${esc(a.last_error)}</div>` : ""}
+        </td>
+        <td>${a.proxy_name ? `<span class="badge badge-purple">${esc(a.proxy_name)}</span>` : `<span style="color:var(--text-muted);font-size:12px;">直连</span>`}</td>
+        <td class="mono" style="color:${balColor};font-weight:600;">${bal} CU</td>
+        <td class="mono">${rate} /hr</td>
+        <td class="mono">${cnt} 台</td>
+        <td class="mono" style="font-size:12px;color:var(--text-muted);">${synced}</td>
+        <td>
+          <div class="action-row">
+            <button type="button" class="btn btn-xs" onclick="refreshColabAccount(${a.id})">刷新</button>
+            <button type="button" class="btn btn-xs btn-danger" onclick="deleteColabAccount(${a.id}, '${esc(a.email)}')">移除</button>
           </div>
-        </div>
-        <div class="action-row">
-          <button type="button" class="btn btn-xs" onclick="refreshColabAccount(${a.id})">刷新</button>
-          <button type="button" class="btn btn-xs btn-danger" onclick="deleteColabAccount(${a.id}, '${esc(a.email)}')">移除</button>
-        </div>
-      </div>`;
+        </td>
+      </tr>`;
     })
     .join("");
 }
 
 async function openColabModal() {
   if (!state.proxies) await loadProxies();
-  await loadColabAccounts();
+  renderColabModalContent();
+  document.getElementById("colabOAuthCode").value = "";
   openModal("colabModal");
 }
 
@@ -4196,7 +4239,7 @@ async function openColabOAuthPage() {
   try {
     const res = await api("/api/colab/oauth-url");
     window.open(res.auth_url, "_blank", "noopener");
-    toast("已打开 Google 授权页，授权后请复制地址栏完整 URL 粘贴回来", "info");
+    toast("已打开 Google 授权页，授权后请复制页面显示的授权码粘贴回来", "info");
   } catch (err) {
     toast(`获取授权链接失败: ${err.message}`, "error");
   }
@@ -4206,7 +4249,7 @@ async function submitColabBindAccount() {
   const codeOrUrl = (document.getElementById("colabOAuthCode").value || "").trim();
   const proxyId = document.getElementById("colabBindProxyId").value || "";
   if (!codeOrUrl) {
-    toast("请先粘贴 Google 回调 URL 或授权码", "error");
+    toast("请先粘贴 Google 页面显示的授权码", "error");
     return;
   }
   try {
@@ -4218,6 +4261,7 @@ async function submitColabBindAccount() {
     });
     document.getElementById("colabOAuthCode").value = "";
     toast(`已绑定 Google 账号: ${res.account.email}`, "success");
+    closeModal("colabModal");
     await loadColabAccounts();
   } catch (err) {
     toast(`绑定失败: ${err.message}`, "error");

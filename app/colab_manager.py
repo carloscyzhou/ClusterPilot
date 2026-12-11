@@ -36,7 +36,9 @@ COLAB_OAUTH_CLIENT_ID = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.goog
 COLAB_OAUTH_CLIENT_SECRET = "d-FL95Q19q7MQmFpd7hHD0Ty"
 COLAB_OAUTH_AUTH_URI = "https://accounts.google.com/o/oauth2/auth"
 COLAB_OAUTH_TOKEN_URI = "https://oauth2.googleapis.com/token"
-COLAB_OAUTH_REDIRECT_URI = "http://localhost"
+# Official Google Cloud SDK remote landing page registered to this OAuth client:
+# displays the authorization code directly on Google's page with a copy button (no localhost needed!).
+COLAB_OAUTH_REDIRECT_URI = "https://sdk.cloud.google.com/applicationdefaultauthcode.html"
 COLAB_OAUTH_SCOPES = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.profile",
@@ -105,6 +107,7 @@ def build_oauth_authorize_url(state_token: str = "") -> Dict[str, str]:
         "scope": " ".join(COLAB_OAUTH_SCOPES),
         "access_type": "offline",
         "prompt": "consent select_account",
+        "token_usage": "remote",
         "state": st,
     }
     return {
@@ -138,7 +141,12 @@ def exchange_oauth_code(
     proxy_password: str = "",
 ) -> Dict[str, Any]:
     """Exchange OAuth2 authorization code for access_token, refresh_token, and Google email."""
-    code = extract_oauth_code(code_or_url)
+    raw = (code_or_url or "").strip()
+    redirect_uri = COLAB_OAUTH_REDIRECT_URI
+    if raw.startswith("http://localhost"):
+        parsed = urlparse(raw)
+        redirect_uri = f"{parsed.scheme}://{parsed.netloc}"
+    code = extract_oauth_code(raw)
     with _http_client(proxy_url, proxy_username, proxy_password, timeout=25.0) as client:
         resp = client.post(
             COLAB_OAUTH_TOKEN_URI,
@@ -146,7 +154,7 @@ def exchange_oauth_code(
                 "code": code,
                 "client_id": COLAB_OAUTH_CLIENT_ID,
                 "client_secret": COLAB_OAUTH_CLIENT_SECRET,
-                "redirect_uri": COLAB_OAUTH_REDIRECT_URI,
+                "redirect_uri": redirect_uri,
                 "grant_type": "authorization_code",
             },
         )
