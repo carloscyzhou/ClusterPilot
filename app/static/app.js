@@ -1479,7 +1479,7 @@ async function submitChangePassword(e) {
 /* ---------------- Navigation & Mobile Drawer ---------------- */
 const VIEW_TITLES = {
   dashboard: "集群总览",
-  servers: "客机管理",
+  servers: "算力管理",
   tasks: "训练任务",
   occupancy: "空闲占用",
   mcp: "MCP 与密钥",
@@ -2378,7 +2378,7 @@ function renderDashboard() {
   const grid = document.getElementById("dashboardServers");
   if (!state.servers.length) {
     grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;">
-      暂无客机服务器。点击左侧「客机管理」添加您的第一台 SSH 服务器。
+      暂无客机服务器。点击左侧「算力管理」添加您的第一台 SSH 服务器。
     </div>`;
     return;
   }
@@ -2664,6 +2664,11 @@ function bindServerDragHandlers(tbody) {
 
 function renderServersTable() {
   const tbody = document.getElementById("serversTableBody");
+  const sumEl = document.getElementById("sshNodesSummary");
+  if (sumEl) {
+    const onlineCnt = state.servers.filter((s) => s.status === "online").length;
+    sumEl.textContent = `${onlineCnt}/${state.servers.length} 在线`;
+  }
   if (!state.servers.length) {
     tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无客机，请点击右上角「+ 添加客机」</td></tr>`;
     return;
@@ -3361,18 +3366,54 @@ async function copyGeneratedSshPubKey() {
   }
 }
 
+function toggleComputeCard(cardId) {
+  const card = document.getElementById(cardId);
+  if (card) card.classList.toggle("collapsed");
+}
+
+function setAddComputeTab(tab) {
+  const isColab = tab === "colab";
+  const tabSsh = document.getElementById("computeTabSsh");
+  const tabColab = document.getElementById("computeTabColab");
+  const form = document.getElementById("serverForm");
+  const colabPane = document.getElementById("colabBindPane");
+  const saveBtn = document.getElementById("serverModalSaveBtn");
+  const bindBtn = document.getElementById("colabModalBindBtn");
+  if (tabSsh) tabSsh.classList.toggle("active", !isColab);
+  if (tabColab) tabColab.classList.toggle("active", isColab);
+  if (form) form.style.display = isColab ? "none" : "block";
+  if (colabPane) colabPane.style.display = isColab ? "block" : "none";
+  if (saveBtn) saveBtn.style.display = isColab ? "none" : "inline-flex";
+  if (bindBtn) bindBtn.style.display = isColab ? "inline-flex" : "none";
+  if (isColab) {
+    renderColabModalContent();
+    updateColabBindBtnState();
+  }
+}
+
+function updateColabBindBtnState() {
+  const btn = document.getElementById("colabModalBindBtn");
+  const inp = document.getElementById("colabOAuthCode");
+  if (btn && inp) {
+    btn.disabled = !inp.value.trim();
+  }
+}
+
 async function openServerModal(serverId = null) {
   document.getElementById("serverForm").reset();
   document.getElementById("srvId").value = serverId || "";
   document.getElementById("srvPubKeyBox").style.display = "none";
   document.getElementById("srvGeneratedPubKey").value = "";
+  const switchWrap = document.getElementById("computeProviderSwitchWrap");
   if (!state.proxies) {
     await loadProxies();
   }
   if (serverId) {
     const s = state.servers.find((x) => x.id === serverId);
     if (!s) return;
-    document.getElementById("serverModalTitle").textContent = `编辑客机 - ${s.name}`;
+    if (switchWrap) switchWrap.style.display = "none";
+    setAddComputeTab("ssh");
+    document.getElementById("serverModalTitle").textContent = `编辑算力节点 - ${s.name}`;
     document.getElementById("srvName").value = s.name;
     document.getElementById("srvHost").value = s.host;
     document.getElementById("srvPort").value = s.port;
@@ -3388,9 +3429,13 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvNotes").value = s.notes || "";
     setServerAuthType(s.auth_type || "password");
   } else {
-    document.getElementById("serverModalTitle").textContent = "添加客机服务器";
+    if (switchWrap) switchWrap.style.display = "block";
+    setAddComputeTab("ssh");
+    document.getElementById("serverModalTitle").textContent = "添加算力";
     document.getElementById("srvPwHint").textContent = "*";
     document.getElementById("srvReleaseBuffer").value = 10;
+    document.getElementById("colabOAuthCode").value = "";
+    updateColabBindBtnState();
     populateProxySelect("");
     const occEn = document.getElementById("srvOccEnabled");
     if (occEn) occEn.checked = true;
@@ -4194,9 +4239,15 @@ function renderColabModalContent() {
 
   populateTaskColabAccounts();
 
+  const colabSum = document.getElementById("colabAccountsSummary");
+  if (colabSum) {
+    const totalCu = accounts.reduce((acc, a) => acc + Number(a.current_balance || 0), 0);
+    colabSum.textContent = accounts.length ? `${accounts.length} 个账号 · 共 ${totalCu.toFixed(1)} CU` : "0 个账号";
+  }
+
   if (!tbody) return;
   if (!accounts.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂未绑定 Google Colab 账号，点击右上角「+ 绑定 Google 账号」即可接入</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂未绑定 Google Colab 账号，点击右上角「+ 添加算力」选择 Google Colab 即可绑定</td></tr>`;
     return;
   }
   tbody.innerHTML = accounts
@@ -4266,8 +4317,9 @@ async function submitColabBindAccount() {
     });
     document.getElementById("colabOAuthCode").value = "";
     state.colabCodeVerifier = "";
+    updateColabBindBtnState();
     toast(`已绑定 Google 账号: ${res.account.email}`, "success");
-    closeModal("colabModal");
+    closeModal("serverModal");
     await loadColabAccounts();
   } catch (err) {
     toast(`绑定失败: ${err.message}`, "error");

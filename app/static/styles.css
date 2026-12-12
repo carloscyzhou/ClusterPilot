@@ -588,6 +588,53 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 #view-servers th:nth-child(6), #view-servers td:nth-child(6) { width: 9%; }
 #view-servers th:nth-child(7), #view-servers td:nth-child(7) { width: 23%; min-width: 220px; }
 
+#colabAccountsTable th:nth-child(1), #colabAccountsTable td:nth-child(1) { width: 24%; }
+#colabAccountsTable th:nth-child(2), #colabAccountsTable td:nth-child(2) { width: 11%; }
+#colabAccountsTable th:nth-child(3), #colabAccountsTable td:nth-child(3) { width: 14%; }
+#colabAccountsTable th:nth-child(4), #colabAccountsTable td:nth-child(4) { width: 12%; }
+#colabAccountsTable th:nth-child(5), #colabAccountsTable td:nth-child(5) { width: 9%; }
+#colabAccountsTable th:nth-child(6), #colabAccountsTable td:nth-child(6) { width: 16%; }
+#colabAccountsTable th:nth-child(7), #colabAccountsTable td:nth-child(7) { width: 14%; min-width: 116px; }
+
+.collapse-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 0;
+  margin-bottom: 12px;
+}
+.collapse-card.collapsed .collapse-head {
+  margin-bottom: 0;
+}
+.collapse-card.collapsed .collapse-body {
+  display: none;
+}
+.collapse-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.collapse-chevron {
+  width: 16px;
+  height: 16px;
+  color: var(--text-muted);
+  transition: transform 0.18s ease;
+  flex-shrink: 0;
+}
+.collapse-card.collapsed .collapse-chevron {
+  transform: rotate(-90deg);
+}
+.collapse-summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 #view-tasks th:nth-child(1), #view-tasks td:nth-child(1) { width: 22%; }
 #view-tasks th:nth-child(2), #view-tasks td:nth-child(2) { width: 11%; }
 #view-tasks th:nth-child(3), #view-tasks td:nth-child(3) { width: 13%; }

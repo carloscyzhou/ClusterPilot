@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261211d" />
+  <link rel="stylesheet" href="static/styles.css?v=20261212a" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -68,7 +68,7 @@
       </button>
       <button class="nav-btn" data-view="servers">
         <svg class="nav-icon" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
-        <span class="nav-label">客机管理</span>
+        <span class="nav-label">算力管理</span>
       </button>
       <button class="nav-btn" data-view="tasks">
         <svg class="nav-icon" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -154,62 +154,76 @@
       <div class="server-grid" id="dashboardServers"></div>
     </section>
 
-    <!-- 2. Servers -->
+    <!-- 2. Servers / Compute -->
     <section id="view-servers" class="view">
       <div class="page-header">
         <div>
-          <h1 class="page-title">客机管理</h1>
+          <h1 class="page-title">算力管理</h1>
         </div>
         <div class="header-actions">
           <button class="btn" onclick="openProxyModal()">代理管理</button>
-          <button class="btn btn-primary" onclick="openServerModal()">+ 添加客机</button>
+          <button class="btn btn-primary" onclick="openServerModal()">+ 添加算力</button>
         </div>
       </div>
 
-      <div class="card">
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>名称 / 地址</th>
-                <th>状态</th>
-                <th>环境</th>
-                <th>到期释放时间</th>
-                <th>GPU</th>
-                <th>当前任务</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="serversTableBody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card" style="margin-top:16px;">
-        <div class="card-header">
-          <div class="card-title">Google Colab 账号池（按需随任务创建算力）</div>
-          <div class="action-row">
-            <button type="button" class="btn btn-xs" onclick="refreshAllColabAccounts()">刷新余额</button>
-            <button type="button" class="btn btn-xs btn-primary" onclick="openColabModal()">+ 绑定 Google 账号</button>
+      <div class="card collapse-card" id="sshNodesCard">
+        <div class="collapse-head" onclick="toggleComputeCard('sshNodesCard')">
+          <div class="collapse-title-wrap">
+            <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+            <div class="card-title">受管 SSH 节点</div>
+            <span class="collapse-summary mono" id="sshNodesSummary"></span>
           </div>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Google 账号</th>
-                <th>网络代理</th>
-                <th>剩余算力 (CU)</th>
-                <th>消耗速率</th>
-                <th>活跃实例</th>
-                <th>最近同步</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="colabAccountsTableBody">
-              <tr><td colspan="7" class="empty-state">暂未绑定 Google Colab 账号</td></tr>
-            </tbody>
-          </table>
+        <div class="collapse-body">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>名称 / 地址</th>
+                  <th>状态</th>
+                  <th>环境</th>
+                  <th>到期释放时间</th>
+                  <th>GPU</th>
+                  <th>当前任务</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="serversTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card collapse-card" id="colabAccountsCard" style="margin-top:16px;">
+        <div class="collapse-head" onclick="toggleComputeCard('colabAccountsCard')">
+          <div class="collapse-title-wrap">
+            <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+            <div class="card-title">Google Colab 账号池</div>
+            <span class="collapse-summary mono" id="colabAccountsSummary"></span>
+          </div>
+          <div class="action-row" onclick="event.stopPropagation()">
+            <button type="button" class="btn btn-xs" onclick="refreshAllColabAccounts()">刷新余额</button>
+          </div>
+        </div>
+        <div class="collapse-body">
+          <div class="table-wrap">
+            <table id="colabAccountsTable">
+              <thead>
+                <tr>
+                  <th>Google 账号</th>
+                  <th>网络代理</th>
+                  <th>剩余算力 (CU)</th>
+                  <th>消耗速率</th>
+                  <th>活跃实例</th>
+                  <th>最近同步</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="colabAccountsTableBody">
+                <tr><td colspan="7" class="empty-state">暂未绑定 Google Colab 账号</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
@@ -443,7 +457,7 @@
     </button>
     <button type="button" class="mb-nav-btn" data-view="servers" onclick="switchView('servers')">
       <svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
-      <span>客机</span>
+      <span>算力</span>
     </button>
     <button type="button" class="mb-nav-btn" data-view="tasks" onclick="switchView('tasks')">
       <svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -555,10 +569,33 @@
   <div class="modal-backdrop" id="serverModal">
     <div class="modal">
       <div class="modal-header">
-        <div class="modal-title" id="serverModalTitle">添加客机服务器</div>
+        <div class="modal-title" id="serverModalTitle">添加算力</div>
         <div class="action-row">
-          <button type="submit" form="serverForm" class="btn btn-sm btn-primary">保存</button>
+          <button type="submit" form="serverForm" class="btn btn-sm btn-primary" id="serverModalSaveBtn">保存</button>
+          <button type="button" class="btn btn-sm btn-primary" id="colabModalBindBtn" style="display:none;" disabled onclick="submitColabBindAccount()">完成绑定</button>
           <button class="modal-close" onclick="closeModal('serverModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <div id="computeProviderSwitchWrap" style="padding:12px 20px 0;">
+        <div class="seg-control">
+          <button type="button" class="seg-btn active" id="computeTabSsh" onclick="setAddComputeTab('ssh')">SSH 服务器</button>
+          <button type="button" class="seg-btn" id="computeTabColab" onclick="setAddComputeTab('colab')">Google Colab 账号</button>
+        </div>
+      </div>
+      <div id="colabBindPane" style="display:none;">
+        <div class="modal-body">
+          <div class="form-group">
+            <label>网络代理（访问 Google API 所需）</label>
+            <select id="colabBindProxyId"></select>
+          </div>
+          <div class="form-group">
+            <label>第一步：前往 Google 完成账号授权</label>
+            <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" onclick="openColabOAuthPage()">打开 Google 授权页面</button>
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>第二步：粘贴 Google 页面显示的授权码 (Authorization Code)</label>
+            <input type="text" id="colabOAuthCode" class="mono" placeholder="点击 Google 页面上的复制按钮后粘贴到此处" oninput="updateColabBindBtnState()" />
+          </div>
         </div>
       </div>
       <form id="serverForm" onsubmit="submitServerForm(event)">
@@ -1015,33 +1052,6 @@
     </div>
   </div>
 
-  <!-- Modal: Bind Google Colab Account -->
-  <div class="modal-backdrop" id="colabModal">
-    <div class="modal">
-      <div class="modal-header">
-        <div class="modal-title">绑定 Google Colab 账号</div>
-        <div class="action-row">
-          <button type="button" class="btn btn-sm btn-primary" onclick="submitColabBindAccount()">完成绑定</button>
-          <button class="modal-close" onclick="closeModal('colabModal')" title="关闭">&times;</button>
-        </div>
-      </div>
-      <div class="modal-body">
-        <div class="form-group">
-          <label>网络代理（访问 Google API 所需）</label>
-          <select id="colabBindProxyId"></select>
-        </div>
-        <div class="form-group">
-          <label>第一步：前往 Google 完成账号授权</label>
-          <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" onclick="openColabOAuthPage()">打开 Google 授权页面</button>
-        </div>
-        <div class="form-group" style="margin-bottom:0;">
-          <label>第二步：粘贴 Google 页面显示的授权码 (Authorization Code)</label>
-          <input type="text" id="colabOAuthCode" class="mono" placeholder="点击 Google 页面上的复制按钮后粘贴到此处" />
-        </div>
-      </div>
-    </div>
-  </div>
-
   <!-- Modal: Unified Dangerous Action Confirmation -->
   <div class="modal-backdrop" id="confirmModal">
     <div class="modal">
@@ -1062,6 +1072,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261211d"></script>
+  <script src="static/app.js?v=20261212a"></script>
 </body>
 </html>

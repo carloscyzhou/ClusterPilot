@@ -120,8 +120,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             "properties": {
                 "name": {"type": "string", "description": "任务名称"},
                 "command": {"type": "string", "description": "启动命令，例如 python3 train.py --epochs 10"},
-                "assign_mode": {"type": "string", "enum": ["auto", "manual"], "default": "auto"},
+                "assign_mode": {"type": "string", "enum": ["auto", "manual", "colab"], "default": "auto", "description": "分配模式：auto(智能调度)、manual(手动指定客机)、colab(按需申请 Google Colab 算力)"},
                 "server_id": {"type": "integer", "description": "manual 模式必填的目标服务器 ID"},
+                "colab_account_id": {"type": "integer", "description": "colab 模式可选，指定 Google 账号 ID（留空自动选择余额最高的账号）"},
+                "colab_accelerator": {"type": "string", "enum": ["T4", "L4", "A100", "H100", "G4", "V5E1", "V6E1", "NONE"], "default": "T4", "description": "colab 模式 GPU/TPU 规格"},
+                "colab_high_mem": {"type": "boolean", "default": False, "description": "colab 模式是否启用高内存机型 (--high-mem)"},
+                "colab_auto_stop_minutes": {"type": "integer", "default": 15, "description": "colab 模式任务完成后空闲自动停机释放的分钟数（0=不自动停机）"},
                 "gpu_count": {"type": "integer", "default": 1},
                 "min_gpu_mem_mb": {"type": "integer", "default": 0},
                 "gpu_indices": {"type": "string", "default": "", "description": "可选指定 GPU 编号，如 0,1"},
@@ -264,6 +268,32 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "list_colab_accounts",
+        "description": "列出已绑定的 Google Colab 账号池，返回各账号剩余算力单元 (Compute Units)、每小时消耗速率与活跃实例数。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "refresh_colab_accounts",
+        "description": "实时刷新指定或全部 Google Colab 账号的 Compute Units 余额与消耗速率。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "integer", "description": "可选，指定刷新的 Colab 账号 ID；留空刷新全部账号"},
+            },
+        },
+    },
+    {
+        "name": "stop_colab_server",
+        "description": "停机并释放一台 Google Colab 算力实例，立即停止扣除 Compute Units。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "Colab 客机 ID"},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
         "name": "list_audit_logs",
         "description": "查询系统操作审计日志，可按操作人用户名、来源（web/mcp）或动作过滤。",
         "inputSchema": {
@@ -299,11 +329,16 @@ def _cluster_summary_data() -> Dict[str, Any]:
         if float((s.get("last_metrics") or {}).get("disk_percent", 0)) >= 90.0
     ]
 
+    colab_accounts = db.list_colab_accounts()
+    colab_total_cu = round(sum(float(a.get("current_balance") or 0.0) for a in colab_accounts), 2)
+
     return {
         "servers_total": len(servers),
         "servers_online": len(online),
         "servers_offline": len(servers) - len(online),
         "servers_expired": len(expired),
+        "colab_accounts_total": len(colab_accounts),
+        "colab_total_balance_cu": colab_total_cu,
         "gpus_total": total_gpus,
         "gpus_allocated": allocated_gpus,
         "gpus_free": max(0, total_gpus - allocated_gpus),
@@ -675,6 +710,69 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             "stderr": err[:max_bytes],
             "truncated": truncated,
         }
+
+    if name == "list_colab_accounts":
+        accounts = db.list_colab_accounts()
+        return {
+            "accounts": accounts,
+            "total_balance_cu": round(sum(float(a.get("current_balance") or 0.0) for a in accounts), 2),
+        }
+
+    if name == "refresh_colab_accounts":
+        import time as _time
+        from app.colab_manager import fetch_account_ccu
+
+        def _persist_cb(aid: int, tok: str, exp: float):
+            db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+
+        req_id = args.get("account_id")
+        targets = [db.get_colab_account(int(req_id), include_secrets=True)] if req_id is not None else db.list_colab_accounts(include_secrets=True)
+        targets = [t for t in targets if t]
+        if req_id is not None and not targets:
+            return {"ok": False, "error": f"Colab 账号 {req_id} 不存在"}
+        results = []
+        for acc in targets:
+            try:
+                ccu = fetch_account_ccu(acc, persist_cb=_persist_cb)
+                updated = db.update_colab_account(int(acc["id"]), {
+                    "current_balance": ccu["current_balance"],
+                    "consumption_rate_hourly": ccu["consumption_rate_hourly"],
+                    "assignments_count": ccu["assignments_count"],
+                    "last_synced_at": _time.time(),
+                    "last_error": "",
+                })
+                results.append(updated or acc)
+            except Exception as exc:
+                db.update_colab_account(int(acc["id"]), {"last_error": str(exc)})
+                results.append({"id": acc["id"], "email": acc["email"], "error": str(exc)})
+        return {"ok": True, "accounts": results}
+
+    if name == "stop_colab_server":
+        from app.colab_manager import unassign_colab_runtime
+
+        sid = int(args["server_id"])
+        srv = db.get_server(sid, include_password=True)
+        if not srv or srv.get("provider") != "colab":
+            return {"ok": False, "error": f"服务器 {sid} 不存在或不是 Colab 实例"}
+        ep = (srv.get("colab_endpoint") or "").strip()
+        acc = db.get_colab_account(int(srv["colab_account_id"]), include_secrets=True) if srv.get("colab_account_id") else None
+        if ep and acc:
+            def _persist_cb(aid: int, tok: str, exp: float):
+                db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+            try:
+                unassign_colab_runtime(acc, ep, persist_cb=_persist_cb)
+            except Exception:
+                pass
+        ssh_manager.close_server(sid)
+        db.update_server(sid, {
+            "status": "offline",
+            "colab_endpoint": "",
+            "colab_runtime_url": "",
+            "colab_runtime_token": "",
+            "last_error": "已通过 MCP 停机释放",
+        })
+        audit_actor(act, "colab.stop", target_type="server", target_id=sid, target_name=srv["name"])
+        return {"ok": True, "message": f"已停机释放 Colab 实例 {srv['name']}"}
 
     if name == "list_audit_logs":
         logs = db.list_audit_logs(
