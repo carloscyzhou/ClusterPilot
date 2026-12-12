@@ -12,9 +12,11 @@ Supports:
 
 import base64
 import hashlib
+import html as _html
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -247,6 +249,42 @@ def ensure_valid_access_token(account: Dict[str, Any], persist_cb=None) -> str:
     return new_tok
 
 
+def _summarize_http_error(resp: httpx.Response) -> str:
+    """Extract a concise, human-readable 1-line summary from Google JSON or HTML error responses."""
+    raw = (resp.text or "").strip()
+    if not raw:
+        return resp.reason_phrase or f"HTTP {resp.status_code}"
+    # 1. Try JSON (strip XSSI prefix first)
+    cleaned = _strip_xssi(raw).strip()
+    if cleaned.startswith("{"):
+        try:
+            obj = json.loads(cleaned)
+            err_obj = obj.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                return str(err_obj["message"]).strip()[:200]
+            if isinstance(err_obj, str) and err_obj.strip():
+                return err_obj.strip()[:200]
+            for k in ("message", "detail", "error_description"):
+                if obj.get(k):
+                    return str(obj[k]).strip()[:200]
+        except Exception:
+            pass
+    # 2. If HTML error page (e.g. Google 400/403/502 page), extract <title> + plain text without tags
+    if "<html" in raw.lower() or "<!doctype" in raw.lower() or "<title" in raw.lower():
+        m_title = re.search(r"<title[^>]*>(.*?)</title>", raw, flags=re.IGNORECASE | re.DOTALL)
+        title = _html.unescape(re.sub(r"\s+", " ", m_title.group(1)).strip()) if m_title else ""
+        # Remove style/script blocks then strip tags
+        no_sc = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.IGNORECASE | re.DOTALL)
+        plain = _html.unescape(re.sub(r"<[^>]+>", " ", no_sc))
+        plain = re.sub(r"\s+", " ", plain).strip()
+        if title and title.lower() not in plain.lower():
+            summary = f"{title}: {plain}"
+        else:
+            summary = title or plain
+        return (summary or f"HTTP {resp.status_code}")[:180]
+    return re.sub(r"\s+", " ", cleaned)[:200]
+
+
 def _colab_request(
     account: Dict[str, Any],
     path: str,
@@ -279,7 +317,8 @@ def _colab_request(
             kwargs["content"] = b"{}"
         resp = client.request(method.upper(), url, **kwargs)
         if resp.status_code >= 400:
-            raise RuntimeError(f"Colab API {method} {path} 失败 (HTTP {resp.status_code}): {resp.text[:300]}")
+            summary = _summarize_http_error(resp)
+            raise RuntimeError(f"Colab API {method} {path} 失败 (HTTP {resp.status_code}): {summary}")
         body = _strip_xssi(resp.text).strip()
         if not body:
             return {}
@@ -327,7 +366,12 @@ def assign_colab_runtime(
     if high_mem and acc in HIGH_MEM_ACCELERATORS:
         params["shape"] = "hm"
 
-    first = _colab_request(account, f"{TUN_PREFIX}/assign", method="GET", params=params, timeout=45.0, persist_cb=persist_cb)
+    try:
+        first = _colab_request(account, f"{TUN_PREFIX}/assign", method="GET", params=params, timeout=45.0, persist_cb=persist_cb)
+    except RuntimeError as exc:
+        if "HTTP 400" in str(exc):
+            raise RuntimeError(f"Colab 拒绝分配 {acc}（HTTP 400）：该规格当前账号可能无权限、暂不可用或不支持所选内存规格") from exc
+        raise
     if first.get("endpoint") and first.get("runtimeProxyInfo"):
         res = first
     else:
