@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261212b" />
+  <link rel="stylesheet" href="static/styles.css?v=20261212c" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -582,7 +582,7 @@
           <button type="button" class="seg-btn" id="computeTabColab" onclick="setAddComputeTab('colab')">Google Colab 账号</button>
         </div>
       </div>
-      <div id="colabBindPane" style="display:none;">
+      <div id="colabBindPane" style="display:none;flex-direction:column;flex:1;min-height:0;overflow:hidden;">
         <div class="modal-body">
           <div class="form-group">
             <label>网络代理（访问 Google API 所需）</label>
@@ -602,7 +602,7 @@
         <div class="modal-body">
           <input type="hidden" id="srvId" />
           <div class="ssh-quick-parse">
-            <input type="text" id="srvQuickSsh" class="mono" placeholder="快捷粘贴 SSH 命令自动填充，如：ssh user@192.168.1.100 -p 22" oninput="tryParseSshCommand(this.value, false)" onpaste="setTimeout(() => tryParseSshCommand(document.getElementById('srvQuickSsh').value, true), 0)" />
+            <input type="text" id="srvQuickSsh" class="mono" autocomplete="off" placeholder="快捷粘贴 SSH 命令自动填充，如：ssh user@192.168.1.100 -p 22" oninput="tryParseSshCommand(this.value, false)" onpaste="setTimeout(() => tryParseSshCommand(document.getElementById('srvQuickSsh').value, true), 0)" />
             <button type="button" class="btn btn-xs btn-primary" onclick="tryParseSshCommand(document.getElementById('srvQuickSsh').value, true)">解析</button>
           </div>
           <div class="form-grid">
@@ -632,7 +632,7 @@
             </div>
             <div class="form-group full" id="srvPasswordGroup">
               <label>SSH 密码 <span id="srvPwHint">*</span></label>
-              <input type="password" id="srvPass" placeholder="输入 SSH 登录密码" />
+              <input type="password" id="srvPass" autocomplete="new-password" placeholder="输入 SSH 登录密码" />
             </div>
             <div class="form-group full" id="srvKeyGroup" style="display:none;">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
@@ -1072,6 +1072,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261212b"></script>
+  <script src="static/app.js?v=20261212c"></script>
 </body>
 </html>

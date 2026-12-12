@@ -3381,8 +3381,8 @@ function setAddComputeTab(tab) {
   const bindBtn = document.getElementById("colabModalBindBtn");
   if (tabSsh) tabSsh.classList.toggle("active", !isColab);
   if (tabColab) tabColab.classList.toggle("active", isColab);
-  if (form) form.style.display = isColab ? "none" : "block";
-  if (colabPane) colabPane.style.display = isColab ? "block" : "none";
+  if (form) form.style.display = isColab ? "none" : "flex";
+  if (colabPane) colabPane.style.display = isColab ? "flex" : "none";
   if (saveBtn) saveBtn.style.display = isColab ? "none" : "inline-flex";
   if (bindBtn) bindBtn.style.display = isColab ? "inline-flex" : "none";
   if (isColab) {
