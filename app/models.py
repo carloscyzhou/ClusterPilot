@@ -90,7 +90,7 @@ class TaskCreate(BaseModel):
     colab_account_id: Optional[int] = None
     colab_accelerator: str = Field(default="T4", max_length=32)
     colab_high_mem: bool = False
-    colab_auto_stop_minutes: int = Field(default=15, ge=0, le=1440)
+    colab_auto_stop_minutes: int = Field(default=2, ge=0, le=1440)
     gpu_count: int = Field(default=1, ge=0, le=32)
     min_gpu_mem_mb: int = Field(default=0, ge=0, le=1048576)
     gpu_indices: str = ""

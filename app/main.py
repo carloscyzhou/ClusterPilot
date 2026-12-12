@@ -1126,7 +1126,7 @@ async def create_task_with_upload(
     colab_account_id: Optional[str] = Form(None),
     colab_accelerator: str = Form("T4"),
     colab_high_mem: bool = Form(False),
-    colab_auto_stop_minutes: int = Form(15),
+    colab_auto_stop_minutes: int = Form(2),
     gpu_count: int = Form(1),
     min_gpu_mem_mb: int = Form(0),
     gpu_indices: str = Form(""),

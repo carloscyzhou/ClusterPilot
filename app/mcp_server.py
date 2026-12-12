@@ -125,7 +125,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "colab_account_id": {"type": "integer", "description": "colab 模式可选，指定 Google 账号 ID（留空自动选择余额最高的账号）"},
                 "colab_accelerator": {"type": "string", "enum": ["T4", "L4", "A100", "H100", "G4", "V5E1", "V6E1", "NONE"], "default": "T4", "description": "colab 模式 GPU/TPU 规格"},
                 "colab_high_mem": {"type": "boolean", "default": False, "description": "colab 模式是否启用高内存机型 (--high-mem)"},
-                "colab_auto_stop_minutes": {"type": "integer", "default": 15, "description": "colab 模式任务完成后空闲自动停机释放的分钟数（0=不自动停机）"},
+                "colab_auto_stop_minutes": {"type": "integer", "default": 2, "description": "colab 模式任务完成后空闲自动停机释放的分钟数（默认 2 分钟，0=不自动停机）"},
                 "gpu_count": {"type": "integer", "default": 1},
                 "min_gpu_mem_mb": {"type": "integer", "default": 0},
                 "gpu_indices": {"type": "string", "default": "", "description": "可选指定 GPU 编号，如 0,1"},

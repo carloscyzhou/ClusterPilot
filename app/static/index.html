@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261212a" />
+  <link rel="stylesheet" href="static/styles.css?v=20261212b" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -789,7 +789,7 @@
                 <div class="form-group" style="margin-bottom:0;">
                   <label>空闲自动停机 (分钟，0=不关)</label>
                   <div class="input-unit-wrap">
-                    <input type="number" id="taskColabAutoStop" value="15" min="0" max="1440" />
+                    <input type="number" id="taskColabAutoStop" value="2" min="0" max="1440" />
                     <span class="input-unit">分钟</span>
                   </div>
                 </div>
@@ -1072,6 +1072,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261212a"></script>
+  <script src="static/app.js?v=20261212b"></script>
 </body>
 </html>

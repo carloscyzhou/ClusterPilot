@@ -3743,7 +3743,7 @@ function openTaskModal(taskId = null) {
       populateTaskColabAccounts(t.colab_account_id || "");
       document.getElementById("taskColabAccel").value = t.colab_accelerator || "T4";
       document.getElementById("taskColabHighMem").checked = !!t.colab_high_mem;
-      document.getElementById("taskColabAutoStop").value = t.colab_auto_stop_minutes ?? 15;
+      document.getElementById("taskColabAutoStop").value = t.colab_auto_stop_minutes ?? 2;
     }
     document.getElementById("taskEstMin").value = t.estimated_duration_minutes ?? 60;
     document.getElementById("taskGpuCount").value = t.gpu_count;
@@ -3798,7 +3798,7 @@ async function submitTaskForm(e) {
             colab_account_id: assignMode === "colab" && document.getElementById("taskColabAccountId").value ? Number(document.getElementById("taskColabAccountId").value) : null,
             colab_accelerator: assignMode === "colab" ? (document.getElementById("taskColabAccel").value || "T4") : "",
             colab_high_mem: assignMode === "colab" ? document.getElementById("taskColabHighMem").checked : false,
-            colab_auto_stop_minutes: assignMode === "colab" ? Number(document.getElementById("taskColabAutoStop").value || 15) : 15,
+            colab_auto_stop_minutes: assignMode === "colab" ? Number(document.getElementById("taskColabAutoStop").value || 2) : 2,
             estimated_duration_minutes: Number(document.getElementById("taskEstMin").value || 0),
             gpu_count: Number(document.getElementById("taskGpuCount").value || 0),
             min_gpu_mem_mb: Number(document.getElementById("taskMinGpuMem").value || 0),
@@ -3837,7 +3837,7 @@ async function submitTaskForm(e) {
           if (cAcc) fd.append("colab_account_id", cAcc);
           fd.append("colab_accelerator", document.getElementById("taskColabAccel").value || "T4");
           fd.append("colab_high_mem", document.getElementById("taskColabHighMem").checked ? "true" : "false");
-          fd.append("colab_auto_stop_minutes", document.getElementById("taskColabAutoStop").value || "15");
+          fd.append("colab_auto_stop_minutes", document.getElementById("taskColabAutoStop").value || "2");
         }
         fd.append("estimated_duration_minutes", document.getElementById("taskEstMin").value || "60");
         fd.append("gpu_count", document.getElementById("taskGpuCount").value || "1");
