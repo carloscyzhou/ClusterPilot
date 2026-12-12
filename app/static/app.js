@@ -2273,6 +2273,14 @@ async function viewBootstrapLogs(serverId, name, ev) {
   }, 3000);
 }
 
+function setDashboardProviderFilter(mode) {
+  state.dashboardProviderFilter = mode || "all";
+  document.querySelectorAll("#dashboardProviderFilter .filter-pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.provider === state.dashboardProviderFilter);
+  });
+  renderDashboard();
+}
+
 /* ---------------- Render Dashboard ---------------- */
 function renderDashboard() {
   const s = state.summary;
@@ -2376,14 +2384,23 @@ function renderDashboard() {
   }
 
   const grid = document.getElementById("dashboardServers");
-  if (!state.servers.length) {
-    grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;">
-      暂无客机服务器。点击左侧「算力管理」添加您的第一台 SSH 服务器。
-    </div>`;
+  const provFilter = state.dashboardProviderFilter || "all";
+  const visibleServers = state.servers.filter((srv) => {
+    if (provFilter === "ssh") return (srv.provider || "ssh") !== "colab";
+    if (provFilter === "colab") return srv.provider === "colab";
+    return true;
+  });
+  if (!visibleServers.length) {
+    const emptyMsg = provFilter === "colab"
+      ? "当前无运行中的 Colab 算力实例（创建任务时选择「Google Colab 算力」即可按需拉起）。"
+      : provFilter === "ssh"
+      ? "暂无客机节点。点击左侧「算力管理」添加 SSH 服务器。"
+      : "暂无算力节点。点击左侧「算力管理」添加 SSH 服务器或绑定 Google Colab 账号。";
+    grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;">${emptyMsg}</div>`;
     return;
   }
 
-  grid.innerHTML = state.servers
+  grid.innerHTML = visibleServers
     .map((srv) => {
       const isOnline = srv.status === "online";
       const activeTasksCnt = Number(srv.active_tasks || 0);
@@ -2664,17 +2681,18 @@ function bindServerDragHandlers(tbody) {
 
 function renderServersTable() {
   const tbody = document.getElementById("serversTableBody");
+  const sshServers = state.servers.filter((s) => (s.provider || "ssh") !== "colab");
   const sumEl = document.getElementById("sshNodesSummary");
   if (sumEl) {
-    const onlineCnt = state.servers.filter((s) => s.status === "online").length;
-    sumEl.textContent = `${onlineCnt}/${state.servers.length} 在线`;
+    const onlineCnt = sshServers.filter((s) => s.status === "online").length;
+    sumEl.textContent = `${onlineCnt}/${sshServers.length} 在线`;
   }
-  if (!state.servers.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无客机，请点击右上角「+ 添加客机」</td></tr>`;
+  if (!sshServers.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无客机节点，点击右上角「+ 添加算力」添加</td></tr>`;
     return;
   }
   const gripSvg = `<svg viewBox="0 0 16 16"><circle cx="5" cy="3.5" r="1.3"/><circle cx="11" cy="3.5" r="1.3"/><circle cx="5" cy="8" r="1.3"/><circle cx="11" cy="8" r="1.3"/><circle cx="5" cy="12.5" r="1.3"/><circle cx="11" cy="12.5" r="1.3"/></svg>`;
-  tbody.innerHTML = state.servers
+  tbody.innerHTML = sshServers
     .map((s) => {
       const isOnline = s.status === "online";
       const m = s.last_metrics || {};
@@ -4224,11 +4242,22 @@ function populateTaskColabAccounts(selectedId = "") {
       .join("");
 }
 
+function toggleColabAccountRow(accountId) {
+  if (!state.expandedColabAccounts) state.expandedColabAccounts = new Set();
+  if (state.expandedColabAccounts.has(accountId)) {
+    state.expandedColabAccounts.delete(accountId);
+  } else {
+    state.expandedColabAccounts.add(accountId);
+  }
+  renderColabModalContent();
+}
+
 function renderColabModalContent() {
   const tbody = document.getElementById("colabAccountsTableBody");
   const bindProxySel = document.getElementById("colabBindProxyId");
   const accounts = state.colabAccounts || [];
   const proxies = state.proxies || [];
+  if (!state.expandedColabAccounts) state.expandedColabAccounts = new Set();
 
   if (bindProxySel) {
     const cur = bindProxySel.value;
@@ -4247,7 +4276,7 @@ function renderColabModalContent() {
 
   if (!tbody) return;
   if (!accounts.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂未绑定 Google Colab 账号，点击右上角「+ 添加算力」选择 Google Colab 即可绑定</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">暂未绑定 Google Colab 账号，点击右上角「+ 添加算力」选择 Google Colab 即可绑定</td></tr>`;
     return;
   }
   tbody.innerHTML = accounts
@@ -4257,24 +4286,60 @@ function renderColabModalContent() {
       const cnt = Number(a.assignments_count || 0);
       const synced = a.last_synced_at ? fmtTime(a.last_synced_at) : "-";
       const balColor = Number(a.current_balance || 0) > 10 ? "#34d399" : Number(a.current_balance || 0) > 0 ? "#fbbf24" : "var(--text-muted)";
+      const isExpanded = state.expandedColabAccounts.has(a.id);
+      const insts = (state.servers || []).filter((s) => s.provider === "colab" && Number(s.colab_account_id) === Number(a.id));
+
+      let subRowHtml = "";
+      if (isExpanded) {
+        const instHtml = insts.length
+          ? `<div class="colab-inst-list">${insts
+              .map((s) => {
+                const gpus = (s.last_metrics && s.last_metrics.gpus) || [];
+                const gpuLabel = gpus.length ? formatGpuModelSummary(gpus) : (s.colab_accelerator || "Colab");
+                return `
+                <div class="colab-inst-item">
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                    <span style="font-weight:600;">${esc(s.name)}</span>
+                    ${badgeHtml(s.status)}
+                    <span class="mono" style="font-size:12px;color:var(--text-muted);">${esc(gpuLabel)}</span>
+                    <span class="mono" style="font-size:12px;color:var(--text-muted);">${s.active_tasks || 0} 个运行中</span>
+                  </div>
+                  <div class="action-row">
+                    ${s.colab_endpoint
+                      ? `<button type="button" class="btn btn-xs btn-warning" onclick="stopColabServer(${s.id}, '${esc(s.name)}')">停机</button>`
+                      : `<button type="button" class="btn btn-xs btn-success" onclick="startColabServer(${s.id}, '${esc(s.name)}')">开机</button>`}
+                    <button type="button" class="btn btn-xs btn-primary" onclick="openServerDetail(${s.id})">详情</button>
+                    <button type="button" class="btn btn-xs" onclick="openWebSsh(${s.id})">SSH</button>
+                    <button type="button" class="btn btn-xs btn-danger" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删除</button>
+                  </div>
+                </div>`;
+              })
+              .join("")}</div>`
+          : `<div style="font-size:12px;color:var(--text-muted);">当前该账号下无运行中的 Colab 实例（创建任务时选择「Google Colab 算力」即可按需自动拉起）。</div>`;
+        subRowHtml = `<tr class="colab-inst-subrow"><td colspan="6">${instHtml}</td></tr>`;
+      }
+
       return `
-      <tr>
+      <tr class="colab-acc-row" onclick="toggleColabAccountRow(${a.id})">
         <td>
-          <div style="font-weight:600;">${esc(a.email)}</div>
-          ${a.last_error ? `<div style="font-size:11px;color:#f87171;" class="truncate" data-full="${esc(a.last_error)}">${esc(a.last_error)}</div>` : ""}
+          <div style="font-weight:600;display:flex;align-items:center;gap:6px;">
+            <span style="color:var(--text-muted);font-size:11px;display:inline-block;width:12px;">${isExpanded ? "▾" : "▸"}</span>
+            <span>${esc(a.email)}</span>
+            ${a.proxy_name ? `<span class="badge badge-purple" style="min-width:40px;height:18px;line-height:18px;font-size:10px;">${esc(a.proxy_name)}</span>` : ""}
+          </div>
+          ${a.last_error ? `<div style="font-size:11px;color:#f87171;padding-left:18px;" class="truncate" data-full="${esc(a.last_error)}">${esc(a.last_error)}</div>` : ""}
         </td>
-        <td>${a.proxy_name ? `<span class="badge badge-purple">${esc(a.proxy_name)}</span>` : `<span style="color:var(--text-muted);font-size:12px;">直连</span>`}</td>
         <td class="mono" style="color:${balColor};font-weight:600;">${bal} CU</td>
         <td class="mono">${rate} /hr</td>
-        <td class="mono">${cnt} 台</td>
+        <td class="mono">${Math.max(cnt, insts.filter((x) => x.status === "online").length)} 台</td>
         <td class="mono" style="font-size:12px;color:var(--text-muted);">${synced}</td>
-        <td>
+        <td onclick="event.stopPropagation()">
           <div class="action-row">
             <button type="button" class="btn btn-xs" onclick="refreshColabAccount(${a.id})">刷新</button>
             <button type="button" class="btn btn-xs btn-danger" onclick="deleteColabAccount(${a.id}, '${esc(a.email)}')">移除</button>
           </div>
         </td>
-      </tr>`;
+      </tr>${subRowHtml}`;
     })
     .join("");
 }

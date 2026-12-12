@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261212d" />
+  <link rel="stylesheet" href="static/styles.css?v=20261212e" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -135,7 +135,12 @@
         </div>
       </div>
 
-      <div class="kpi-grid" id="kpiGrid"></div>
+      <div class="kpi-grid" id="kpiGrid">
+        <div class="kpi-card"><div class="loading-inline"><span class="spinner"></span> 加载中...</div></div>
+        <div class="kpi-card"><div class="loading-inline"><span class="spinner"></span> 加载中...</div></div>
+        <div class="kpi-card"><div class="loading-inline"><span class="spinner"></span> 加载中...</div></div>
+        <div class="kpi-card"><div class="loading-inline"><span class="spinner"></span> 加载中...</div></div>
+      </div>
 
       <div id="dashboardActiveTasksWrap" style="display:none;margin-bottom:22px;">
         <div class="card-header">
@@ -149,9 +154,16 @@
       </div>
 
       <div class="card-header">
-        <div class="card-title">客机实时状态</div>
+        <div class="card-title">算力实时状态</div>
+        <div class="filter-bar" id="dashboardProviderFilter" style="margin-bottom:0;">
+          <button type="button" class="filter-pill active" data-provider="all" onclick="setDashboardProviderFilter('all')">全部</button>
+          <button type="button" class="filter-pill" data-provider="ssh" onclick="setDashboardProviderFilter('ssh')">客机</button>
+          <button type="button" class="filter-pill" data-provider="colab" onclick="setDashboardProviderFilter('colab')">Colab</button>
+        </div>
       </div>
-      <div class="server-grid" id="dashboardServers"></div>
+      <div class="server-grid" id="dashboardServers">
+        <div class="card empty-state" style="grid-column:1/-1;"><span class="loading-inline"><span class="spinner"></span> 正在加载算力状态...</span></div>
+      </div>
     </section>
 
     <!-- 2. Servers / Compute -->
@@ -166,60 +178,63 @@
         </div>
       </div>
 
-      <div class="card collapse-card" id="sshNodesCard">
-        <div class="collapse-head" onclick="toggleComputeCard('sshNodesCard')">
-          <div class="collapse-title-wrap">
-            <div class="card-title">受管 SSH 节点</div>
-            <span class="collapse-summary mono" id="sshNodesSummary"></span>
+      <div class="compute-split-stack">
+        <div class="card collapse-card" id="sshNodesCard">
+          <div class="collapse-head" onclick="toggleComputeCard('sshNodesCard')">
+            <div class="collapse-title-wrap">
+              <div class="card-title">客机节点</div>
+              <span class="collapse-summary mono" id="sshNodesSummary"></span>
+            </div>
+            <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </div>
-          <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-        </div>
-        <div class="collapse-body">
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>名称 / 地址</th>
-                  <th>状态</th>
-                  <th>环境</th>
-                  <th>到期释放时间</th>
-                  <th>GPU</th>
-                  <th>当前任务</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="serversTableBody"></tbody>
-            </table>
+          <div class="collapse-body">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>名称 / 地址</th>
+                    <th>状态</th>
+                    <th>环境</th>
+                    <th>到期释放时间</th>
+                    <th>GPU</th>
+                    <th>当前任务</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="serversTableBody">
+                  <tr><td colspan="7" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载客机节点...</span></td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div class="card collapse-card" id="colabAccountsCard" style="margin-top:16px;">
-        <div class="collapse-head" onclick="toggleComputeCard('colabAccountsCard')">
-          <div class="collapse-title-wrap">
-            <div class="card-title">Google Colab 账号池</div>
-            <span class="collapse-summary mono" id="colabAccountsSummary"></span>
+        <div class="card collapse-card" id="colabAccountsCard">
+          <div class="collapse-head" onclick="toggleComputeCard('colabAccountsCard')">
+            <div class="collapse-title-wrap">
+              <div class="card-title">Google Colab 账号池</div>
+              <span class="collapse-summary mono" id="colabAccountsSummary"></span>
+            </div>
+            <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </div>
-          <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-        </div>
-        <div class="collapse-body">
-          <div class="table-wrap">
-            <table id="colabAccountsTable">
-              <thead>
-                <tr>
-                  <th>Google 账号</th>
-                  <th>网络代理</th>
-                  <th>剩余算力 (CU)</th>
-                  <th>消耗速率</th>
-                  <th>活跃实例</th>
-                  <th>最近同步</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="colabAccountsTableBody">
-                <tr><td colspan="7" class="empty-state">暂未绑定 Google Colab 账号</td></tr>
-              </tbody>
-            </table>
+          <div class="collapse-body">
+            <div class="table-wrap">
+              <table id="colabAccountsTable">
+                <thead>
+                  <tr>
+                    <th>Google 账号</th>
+                    <th>剩余算力 (CU)</th>
+                    <th>消耗速率</th>
+                    <th>活跃实例</th>
+                    <th>最近同步</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="colabAccountsTableBody">
+                  <tr><td colspan="6" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载 Colab 账号...</span></td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </div>
@@ -257,14 +272,16 @@
               <tr>
                 <th>任务</th>
                 <th>状态</th>
-                <th>分配 / 客机</th>
+                <th>分配 / 算力</th>
                 <th>资源 / 预计耗时</th>
                 <th>实时消耗 / 进度</th>
                 <th>提交人</th>
                 <th>操作</th>
               </tr>
             </thead>
-            <tbody id="tasksTableBody"></tbody>
+            <tbody id="tasksTableBody">
+              <tr><td colspan="7" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载训练任务...</span></td></tr>
+            </tbody>
           </table>
           <div id="tasksLazyFooter" class="lazy-footer"></div>
         </div>
@@ -408,7 +425,9 @@
                 <th>IP</th>
               </tr>
             </thead>
-            <tbody id="auditTableBody"></tbody>
+            <tbody id="auditTableBody">
+              <tr><td colspan="7" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载审计日志...</span></td></tr>
+            </tbody>
           </table>
           <div class="lazy-footer" id="auditLazyFooter"></div>
         </div>
@@ -419,7 +438,7 @@
     <section id="view-users" class="view">
       <div class="page-header">
         <div>
-          <h1 class="page-title">用户管理（管理员）</h1>
+          <h1 class="page-title">用户管理</h1>
         </div>
         <div class="header-actions">
           <button class="btn btn-primary" onclick="openModal('userModal')">+ 新增用户</button>
@@ -439,7 +458,9 @@
                 <th>操作</th>
               </tr>
             </thead>
-            <tbody id="usersTableBody"></tbody>
+            <tbody id="usersTableBody">
+              <tr><td colspan="6" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载用户列表...</span></td></tr>
+            </tbody>
           </table>
         </div>
       </div>
@@ -1069,6 +1090,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261212d"></script>
+  <script src="static/app.js?v=20261212e"></script>
 </body>
 </html>
