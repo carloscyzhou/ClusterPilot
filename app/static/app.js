@@ -89,7 +89,7 @@ function fmtDateTimeShort(ts) {
       !target.getAttribute("data-tip") &&
       (target.classList.contains("truncate") || target.classList.contains("truncate-cmd") || target.tagName === "TD") &&
       target.scrollWidth > target.clientWidth + 1;
-    tip.textContent = isTruncated ? `${text}\n（点击复制完整内容）` : text;
+    tip.textContent = text;
     tip.style.display = "block";
     positionTip(e);
   });
@@ -2275,7 +2275,7 @@ async function viewBootstrapLogs(serverId, name, ev) {
 
 function setDashboardProviderFilter(mode) {
   state.dashboardProviderFilter = mode || "all";
-  document.querySelectorAll("#dashboardProviderFilter .filter-pill").forEach((b) => {
+  document.querySelectorAll("#dashboardProviderFilter .chip").forEach((b) => {
     b.classList.toggle("active", b.dataset.provider === state.dashboardProviderFilter);
   });
   renderDashboard();

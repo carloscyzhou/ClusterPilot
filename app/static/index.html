@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261212e" />
+  <link rel="stylesheet" href="static/styles.css?v=20261212f" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -156,9 +156,9 @@
       <div class="card-header">
         <div class="card-title">算力实时状态</div>
         <div class="filter-bar" id="dashboardProviderFilter" style="margin-bottom:0;">
-          <button type="button" class="filter-pill active" data-provider="all" onclick="setDashboardProviderFilter('all')">全部</button>
-          <button type="button" class="filter-pill" data-provider="ssh" onclick="setDashboardProviderFilter('ssh')">客机</button>
-          <button type="button" class="filter-pill" data-provider="colab" onclick="setDashboardProviderFilter('colab')">Colab</button>
+          <button type="button" class="chip active" data-provider="all" onclick="setDashboardProviderFilter('all')">全部</button>
+          <button type="button" class="chip" data-provider="ssh" onclick="setDashboardProviderFilter('ssh')">客机</button>
+          <button type="button" class="chip" data-provider="colab" onclick="setDashboardProviderFilter('colab')">Colab</button>
         </div>
       </div>
       <div class="server-grid" id="dashboardServers">
@@ -1090,6 +1090,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261212e"></script>
+  <script src="static/app.js?v=20261212f"></script>
 </body>
 </html>
