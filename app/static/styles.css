@@ -596,6 +596,10 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 #colabAccountsTable th:nth-child(6), #colabAccountsTable td:nth-child(6) { width: 16%; }
 #colabAccountsTable th:nth-child(7), #colabAccountsTable td:nth-child(7) { width: 14%; min-width: 116px; }
 
+.collapse-card {
+  padding: 0 !important;
+  overflow: hidden;
+}
 .collapse-head {
   display: flex;
   align-items: center;
@@ -603,11 +607,19 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
   gap: 12px;
   cursor: pointer;
   user-select: none;
-  padding: 2px 0;
-  margin-bottom: 12px;
+  padding: 13px 18px;
+  background: rgba(148, 163, 184, 0.03);
+  border-bottom: 1px solid rgba(36, 48, 71, 0.75);
+  transition: background 0.15s;
+}
+.collapse-head:hover {
+  background: rgba(148, 163, 184, 0.06);
 }
 .collapse-card.collapsed .collapse-head {
-  margin-bottom: 0;
+  border-bottom-color: transparent;
+}
+.collapse-body {
+  padding: 4px 16px 14px;
 }
 .collapse-card.collapsed .collapse-body {
   display: none;
@@ -615,15 +627,18 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 .collapse-title-wrap {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
 }
 .collapse-chevron {
   width: 16px;
   height: 16px;
   color: var(--text-muted);
-  transition: transform 0.18s ease;
+  transition: transform 0.2s ease, color 0.15s;
   flex-shrink: 0;
+}
+.collapse-head:hover .collapse-chevron {
+  color: var(--text);
 }
 .collapse-card.collapsed .collapse-chevron {
   transform: rotate(-90deg);

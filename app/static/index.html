@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261212c" />
+  <link rel="stylesheet" href="static/styles.css?v=20261212d" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -169,10 +169,10 @@
       <div class="card collapse-card" id="sshNodesCard">
         <div class="collapse-head" onclick="toggleComputeCard('sshNodesCard')">
           <div class="collapse-title-wrap">
-            <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
             <div class="card-title">受管 SSH 节点</div>
             <span class="collapse-summary mono" id="sshNodesSummary"></span>
           </div>
+          <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         </div>
         <div class="collapse-body">
           <div class="table-wrap">
@@ -197,13 +197,10 @@
       <div class="card collapse-card" id="colabAccountsCard" style="margin-top:16px;">
         <div class="collapse-head" onclick="toggleComputeCard('colabAccountsCard')">
           <div class="collapse-title-wrap">
-            <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
             <div class="card-title">Google Colab 账号池</div>
             <span class="collapse-summary mono" id="colabAccountsSummary"></span>
           </div>
-          <div class="action-row" onclick="event.stopPropagation()">
-            <button type="button" class="btn btn-xs" onclick="refreshAllColabAccounts()">刷新余额</button>
-          </div>
+          <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
         </div>
         <div class="collapse-body">
           <div class="table-wrap">
@@ -1072,6 +1069,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261212c"></script>
+  <script src="static/app.js?v=20261212d"></script>
 </body>
 </html>

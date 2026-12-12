@@ -3201,7 +3201,7 @@ function renderProxiesTable() {
   tbody.innerHTML = list
     .map((p) => {
       const authHtml = p.username || p.has_password
-        ? `<span class="badge badge-cyan" style="min-width:48px;">${esc(p.username || "已设密")}</span>`
+        ? `<span class="mono" style="font-size:12.5px;color:var(--text);">${esc(p.username || "已设密")}</span>`
         : `<span style="color:var(--text-muted);font-size:12px;">无认证</span>`;
       return `
       <tr>
