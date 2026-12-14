@@ -3384,6 +3384,49 @@ async function copyGeneratedSshPubKey() {
   }
 }
 
+function setServerReleaseMode(mode) {
+  const isRel = mode === "rel";
+  const dt = document.getElementById("srvReleaseAt");
+  const relBox = document.getElementById("srvReleaseRelBox");
+  const btn = document.getElementById("srvReleaseModeToggle");
+  if (!dt || !relBox || !btn) return;
+  dt.style.display = isRel ? "none" : "block";
+  relBox.style.display = isRel ? "grid" : "none";
+  btn.textContent = isRel ? "按日期时间" : "按剩余时长";
+  if (isRel) {
+    if (dt.value) {
+      const diffSec = Math.max(0, Math.floor((new Date(dt.value).getTime() - Date.now()) / 1000));
+      document.getElementById("srvRelDays").value = Math.floor(diffSec / 86400) || "";
+      document.getElementById("srvRelHours").value = Math.floor((diffSec % 86400) / 3600) || "";
+      document.getElementById("srvRelMins").value = Math.floor((diffSec % 3600) / 60) || "";
+    } else {
+      document.getElementById("srvRelDays").value = "";
+      document.getElementById("srvRelHours").value = "";
+      document.getElementById("srvRelMins").value = "";
+    }
+  }
+}
+
+function toggleServerReleaseMode() {
+  const relBox = document.getElementById("srvReleaseRelBox");
+  const isCurrentlyRel = relBox && relBox.style.display !== "none";
+  setServerReleaseMode(isCurrentlyRel ? "date" : "rel");
+}
+
+function syncServerReleaseFromRel() {
+  const d = Math.max(0, Number(document.getElementById("srvRelDays").value || 0));
+  const h = Math.max(0, Number(document.getElementById("srvRelHours").value || 0));
+  const m = Math.max(0, Number(document.getElementById("srvRelMins").value || 0));
+  const totalSec = d * 86400 + h * 3600 + m * 60;
+  const dt = document.getElementById("srvReleaseAt");
+  if (!dt) return;
+  if (totalSec <= 0) {
+    dt.value = "";
+  } else {
+    dt.value = toLocalDatetimeInput(Math.floor(Date.now() / 1000) + totalSec);
+  }
+}
+
 function toggleComputeCard(cardId) {
   const card = document.getElementById(cardId);
   if (card) card.classList.toggle("collapsed");
@@ -3438,6 +3481,7 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvUser").value = s.username;
     document.getElementById("srvPwHint").textContent = "(留空则不修改)";
     document.getElementById("srvReleaseAt").value = toLocalDatetimeInput(s.release_at);
+    setServerReleaseMode("date");
     document.getElementById("srvReleaseBuffer").value = s.release_buffer_minutes ?? 10;
     document.getElementById("srvWorkDir").value = s.work_dir;
     populateProxySelect(s.proxy_id || "");
@@ -3452,6 +3496,7 @@ async function openServerModal(serverId = null) {
     document.getElementById("serverModalTitle").textContent = "添加算力";
     document.getElementById("srvPwHint").textContent = "*";
     document.getElementById("srvReleaseBuffer").value = 10;
+    setServerReleaseMode("date");
     document.getElementById("colabOAuthCode").value = "";
     updateColabBindBtnState();
     populateProxySelect("");
@@ -3559,6 +3604,12 @@ function setTaskAssignMode(mode) {
   document.getElementById("taskServerGroup").style.display = mode === "manual" ? "flex" : "none";
   const colabGroup = document.getElementById("taskColabGroup");
   if (colabGroup) colabGroup.style.display = mode === "colab" ? "block" : "none";
+  document.querySelectorAll("#taskModal .local-quota-field").forEach((el) => {
+    el.style.display = mode === "colab" ? "none" : "flex";
+  });
+  document.querySelectorAll("#taskModal .colab-quota-field").forEach((el) => {
+    el.style.display = mode === "colab" ? "flex" : "none";
+  });
   if (mode === "colab" && (!state.colabAccounts || !state.colabAccounts.length)) {
     loadColabAccounts();
   }
@@ -3773,20 +3824,20 @@ function openTaskModal(taskId = null) {
     document.getElementById("taskNotes").value = t.notes || "";
     handleTaskFileSelect(t.upload_filename || "");
     const canRelaunch = ["completed", "failed", "stopped", "pending"].includes(t.status);
-    document.getElementById("taskAutoStartGroup").style.display = canRelaunch ? "block" : "none";
+    document.getElementById("taskAutoStartGroup").style.display = canRelaunch ? "inline-flex" : "none";
     document.getElementById("taskAutoStart").checked = false;
     const lbl = document.getElementById("taskAutoStartLabel");
-    if (lbl) lbl.textContent = "保存修改后立即重新加入队列并启动";
+    if (lbl) lbl.textContent = "保存后重启";
   } else {
     document.getElementById("taskModalTitle").textContent = "新建训练任务";
     setTaskAssignMode("auto");
     document.getElementById("taskEstMin").value = 60;
     renderTaskEnvRows({});
     handleTaskFileSelect("");
-    document.getElementById("taskAutoStartGroup").style.display = "block";
+    document.getElementById("taskAutoStartGroup").style.display = "inline-flex";
     document.getElementById("taskAutoStart").checked = true;
     const lbl = document.getElementById("taskAutoStartLabel");
-    if (lbl) lbl.textContent = "创建后立即加入队列并自动调度启动";
+    if (lbl) lbl.textContent = "立即启动";
   }
   syncTaskCommandHighlight();
   openModal("taskModal");

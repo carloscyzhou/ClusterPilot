@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261212f" />
+  <link rel="stylesheet" href="static/styles.css?v=20261214a" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -675,8 +675,25 @@
               </div>
             </div>
             <div class="form-group">
-              <label>到期释放时间</label>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
+                <label style="margin:0;">到期释放时间</label>
+                <button type="button" class="btn btn-xs" id="srvReleaseModeToggle" onclick="toggleServerReleaseMode()" style="height:20px;padding:0 7px;font-size:11px;">按剩余时长</button>
+              </div>
               <input type="datetime-local" id="srvReleaseAt" />
+              <div id="srvReleaseRelBox" style="display:none;grid-template-columns:1fr 1fr 1fr;gap:6px;">
+                <div class="input-unit-wrap">
+                  <input type="number" id="srvRelDays" min="0" max="3650" placeholder="0" oninput="syncServerReleaseFromRel()" />
+                  <span class="input-unit">天</span>
+                </div>
+                <div class="input-unit-wrap">
+                  <input type="number" id="srvRelHours" min="0" max="23" placeholder="0" oninput="syncServerReleaseFromRel()" />
+                  <span class="input-unit">时</span>
+                </div>
+                <div class="input-unit-wrap">
+                  <input type="number" id="srvRelMins" min="0" max="59" placeholder="0" oninput="syncServerReleaseFromRel()" />
+                  <span class="input-unit">分</span>
+                </div>
+              </div>
             </div>
             <div class="form-group">
               <label>到期前安全缓冲 (分钟)</label>
@@ -719,7 +736,12 @@
     <div class="modal modal-lg">
       <div class="modal-header">
         <div class="modal-title" id="taskModalTitle">新建训练任务</div>
-        <div class="action-row">
+        <div class="action-row" style="gap:10px;">
+          <label class="switch" id="taskAutoStartGroup" style="font-size:12px;margin:0;">
+            <input type="checkbox" id="taskAutoStart" checked />
+            <span class="switch-track"></span>
+            <span id="taskAutoStartLabel">立即启动</span>
+          </label>
           <button type="submit" form="taskForm" class="btn btn-sm btn-primary">提交任务</button>
           <button class="modal-close" onclick="closeModal('taskModal')" title="关闭">&times;</button>
         </div>
@@ -812,40 +834,41 @@
                   </div>
                 </div>
               </div>
-              <div style="margin-top:10px;">
-                <label class="switch">
-                  <input type="checkbox" id="taskColabHighMem" />
-                  <span class="switch-track"></span>
-                  <span>启用高内存机型 (--high-mem，适用于 CPU / T4 / A100)</span>
-                </label>
-              </div>
             </div>
 
             <div class="quota-grid">
-              <div class="form-group" style="margin-bottom:0;">
+              <div class="form-group local-quota-field" style="margin-bottom:0;">
                 <label>GPU 数量</label>
                 <div class="input-unit-wrap">
                   <input type="number" id="taskGpuCount" value="1" min="0" max="32" />
                   <span class="input-unit">张</span>
                 </div>
               </div>
-              <div class="form-group" style="margin-bottom:0;">
+              <div class="form-group local-quota-field" style="margin-bottom:0;">
                 <label>单卡最低空闲显存</label>
                 <div class="input-unit-wrap">
                   <input type="number" id="taskMinGpuMem" value="0" min="0" />
                   <span class="input-unit">MB</span>
                 </div>
               </div>
-              <div class="form-group" style="margin-bottom:0;">
+              <div class="form-group local-quota-field" style="margin-bottom:0;">
                 <label>指定 GPU 卡号</label>
                 <input type="text" id="taskGpuIndices" placeholder="留空自动分配，如 0,1" class="mono" />
               </div>
-              <div class="form-group" style="margin-bottom:0;">
+              <div class="form-group local-quota-field" style="margin-bottom:0;">
                 <label>CPU 核心数</label>
                 <div class="input-unit-wrap">
                   <input type="number" id="taskCpuCores" value="2" min="0" max="512" />
                   <span class="input-unit">核</span>
                 </div>
+              </div>
+              <div class="form-group colab-quota-field" style="margin-bottom:0;display:none;justify-content:flex-end;">
+                <label>内存规格 (CPU/T4/A100)</label>
+                <label class="switch" style="height:36px;padding:0 10px;background:#0a0f1a;border:1px solid var(--border);border-radius:7px;">
+                  <input type="checkbox" id="taskColabHighMem" />
+                  <span class="switch-track"></span>
+                  <span>高内存</span>
+                </label>
               </div>
               <div class="form-group" style="margin-bottom:0;">
                 <label>预计运行时长（0=不限）</label>
@@ -882,14 +905,6 @@
               </div>
             </div>
             <div class="kv-list" id="taskEnvKvList"></div>
-
-            <div id="taskAutoStartGroup" style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(36, 48, 71, 0.7);">
-              <label class="switch">
-                <input type="checkbox" id="taskAutoStart" checked />
-                <span class="switch-track"></span>
-                <span id="taskAutoStartLabel">创建后立即加入队列并自动调度启动</span>
-              </label>
-            </div>
           </div>
         </div>
       </form>
@@ -1090,6 +1105,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261212f"></script>
+  <script src="static/app.js?v=20261214a"></script>
 </body>
 </html>
