@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261214a" />
+  <link rel="stylesheet" href="static/styles.css?v=20261214b" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -675,12 +675,12 @@
               </div>
             </div>
             <div class="form-group">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
-                <label style="margin:0;">到期释放时间</label>
-                <button type="button" class="btn btn-xs" id="srvReleaseModeToggle" onclick="toggleServerReleaseMode()" style="height:20px;padding:0 7px;font-size:11px;">按剩余时长</button>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;height:18px;margin-bottom:6px;">
+                <label style="margin:0;line-height:18px;">到期释放时间</label>
+                <button type="button" class="btn btn-xs" id="srvReleaseModeToggle" onclick="toggleServerReleaseMode()" style="height:18px;line-height:16px;padding:0 6px;font-size:10.5px;">按日期时间</button>
               </div>
-              <input type="datetime-local" id="srvReleaseAt" />
-              <div id="srvReleaseRelBox" style="display:none;grid-template-columns:1fr 1fr 1fr;gap:6px;">
+              <input type="datetime-local" id="srvReleaseAt" style="display:none;" />
+              <div id="srvReleaseRelBox" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;">
                 <div class="input-unit-wrap">
                   <input type="number" id="srvRelDays" min="0" max="3650" placeholder="0" oninput="syncServerReleaseFromRel()" />
                   <span class="input-unit">天</span>
@@ -696,7 +696,7 @@
               </div>
             </div>
             <div class="form-group">
-              <label>到期前安全缓冲 (分钟)</label>
+              <label style="height:18px;line-height:18px;">到期前安全缓冲 (分钟)</label>
               <input type="number" id="srvReleaseBuffer" value="10" min="0" max="1440" />
             </div>
             <div class="form-group">
@@ -1105,6 +1105,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261214a"></script>
+  <script src="static/app.js?v=20261214b"></script>
 </body>
 </html>

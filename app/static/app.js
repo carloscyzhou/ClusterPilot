@@ -3481,7 +3481,7 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvUser").value = s.username;
     document.getElementById("srvPwHint").textContent = "(留空则不修改)";
     document.getElementById("srvReleaseAt").value = toLocalDatetimeInput(s.release_at);
-    setServerReleaseMode("date");
+    setServerReleaseMode("rel");
     document.getElementById("srvReleaseBuffer").value = s.release_buffer_minutes ?? 10;
     document.getElementById("srvWorkDir").value = s.work_dir;
     populateProxySelect(s.proxy_id || "");
@@ -3496,7 +3496,7 @@ async function openServerModal(serverId = null) {
     document.getElementById("serverModalTitle").textContent = "添加算力";
     document.getElementById("srvPwHint").textContent = "*";
     document.getElementById("srvReleaseBuffer").value = 10;
-    setServerReleaseMode("date");
+    setServerReleaseMode("rel");
     document.getElementById("colabOAuthCode").value = "";
     updateColabBindBtnState();
     populateProxySelect("");
