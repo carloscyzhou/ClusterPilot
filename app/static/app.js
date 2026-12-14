@@ -2308,12 +2308,13 @@ function renderDashboard() {
   const usedVramGb = Math.round(usedVramMb / 1024);
   const onlinePct = s.servers_total ? Math.round((s.servers_online / s.servers_total) * 100) : 0;
   const gpuAllocPct = s.gpus_total ? Math.round((s.gpus_allocated / s.gpus_total) * 100) : 0;
-  const completedCnt = (s.tasks_by_status && s.tasks_by_status.completed) || 0;
-  const failedCnt = (s.tasks_by_status && s.tasks_by_status.failed) || 0;
-  const taskDonePct = s.tasks_total ? Math.round((completedCnt / s.tasks_total) * 100) : 0;
-  const occPct = s.servers_online ? Math.round((s.occupancy_running_servers / s.servers_online) * 100) : 0;
+  const activeTotal = running + queued + paused;
+  const taskRunPct = activeTotal ? Math.round((running / activeTotal) * 100) : 0;
   const colabAccCnt = Number(s.colab_accounts_total || 0);
   const colabCu = Number(s.colab_total_balance_cu || 0);
+  const colabRate = Number(s.colab_total_rate_hourly || 0);
+  const colabInsts = Number(s.colab_active_assignments || 0);
+  const colabBarPct = colabAccCnt > 0 ? Math.min(100, Math.round((colabCu / Math.max(100, colabAccCnt * 500)) * 100)) : 0;
 
   document.getElementById("kpiGrid").innerHTML = `
     <div class="kpi-card" style="--kpi-accent:#34d399;">
@@ -2351,32 +2352,32 @@ function renderDashboard() {
     <div class="kpi-card" style="--kpi-accent:#60a5fa;">
       <div class="kpi-top">
         <span class="kpi-label">训练任务</span>
-        <span class="kpi-pill ${running > 0 ? "ok" : queued > 0 ? "warn" : ""}">${running > 0 ? "执行中" : queued > 0 ? `排队 ${queued}` : "空闲"}</span>
+        <span class="kpi-pill ${running > 0 ? "ok" : queued > 0 ? "warn" : ""}">${running > 0 ? "运行中" : queued > 0 ? `排队 ${queued}` : paused > 0 ? `暂停 ${paused}` : "空闲"}</span>
       </div>
       <div class="kpi-main">
         <span class="kpi-value mono">${running}</span>
-        <span class="kpi-unit">运行中 · 排队 ${queued}</span>
+        <span class="kpi-unit">运行中</span>
       </div>
-      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${taskDonePct}%;"></div></div>
+      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${taskRunPct}%;"></div></div>
       <div class="kpi-foot">
-        <span>完成 ${completedCnt} · 失败 ${failedCnt}</span>
-        <span>暂停 ${paused} · 共 ${s.tasks_total}</span>
+        <span>排队中 ${queued}</span>
+        <span>暂停中 ${paused}</span>
       </div>
     </div>
 
     <div class="kpi-card" style="--kpi-accent:#a78bfa;">
       <div class="kpi-top">
-        <span class="kpi-label">保活与 Colab</span>
-        <span class="kpi-pill ${colabAccCnt > 0 ? "purple" : ""}">${colabAccCnt > 0 ? `${colabCu.toFixed(1)} CU` : "本地保活"}</span>
+        <span class="kpi-label">Colab 算力</span>
+        <span class="kpi-pill ${colabRate > 0 ? "warn" : "purple"}">${colabRate.toFixed(2)} /hr</span>
       </div>
       <div class="kpi-main">
-        <span class="kpi-value mono">${s.occupancy_running_servers}</span>
-        <span class="kpi-unit">台保活中</span>
+        <span class="kpi-value mono">${colabCu.toFixed(1)}</span>
+        <span class="kpi-unit">CU 剩余</span>
       </div>
-      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${occPct}%;"></div></div>
+      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${colabBarPct}%;"></div></div>
       <div class="kpi-foot">
-        <span>${colabAccCnt > 0 ? `Colab ${colabAccCnt} 账号` : "未绑定 Colab"}</span>
-        <span>任务下发自动让卡</span>
+        <span>${colabAccCnt} 个账号</span>
+        <span>活跃实例 ${colabInsts} 台</span>
       </div>
     </div>
   `;

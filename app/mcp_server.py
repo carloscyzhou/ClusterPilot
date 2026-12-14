@@ -387,6 +387,8 @@ def _cluster_summary_data() -> Dict[str, Any]:
 
     colab_accounts = db.list_colab_accounts()
     colab_total_cu = round(sum(float(a.get("current_balance") or 0.0) for a in colab_accounts), 2)
+    colab_total_rate = round(sum(float(a.get("consumption_rate_hourly") or 0.0) for a in colab_accounts), 2)
+    colab_active_insts = sum(int(a.get("assignments_count") or 0) for a in colab_accounts)
 
     return {
         "servers_total": len(servers),
@@ -395,6 +397,8 @@ def _cluster_summary_data() -> Dict[str, Any]:
         "servers_expired": len(expired),
         "colab_accounts_total": len(colab_accounts),
         "colab_total_balance_cu": colab_total_cu,
+        "colab_total_rate_hourly": colab_total_rate,
+        "colab_active_assignments": colab_active_insts,
         "gpus_total": total_gpus,
         "gpus_allocated": allocated_gpus,
         "gpus_free": max(0, total_gpus - allocated_gpus),
