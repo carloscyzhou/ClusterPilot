@@ -3446,6 +3446,8 @@ function setAddComputeTab(tab) {
   if (colabPane) colabPane.style.display = isColab ? "flex" : "none";
   if (saveBtn) saveBtn.style.display = isColab ? "none" : "inline-flex";
   if (bindBtn) bindBtn.style.display = isColab ? "inline-flex" : "none";
+  const occGrp = document.getElementById("srvOccHeaderGroup");
+  if (occGrp) occGrp.style.display = isColab ? "none" : "inline-flex";
   if (isColab) {
     renderColabModalContent();
     updateColabBindBtnState();

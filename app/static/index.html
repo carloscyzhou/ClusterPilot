@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261214b" />
+  <link rel="stylesheet" href="static/styles.css?v=20261214c" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -588,7 +588,12 @@
     <div class="modal">
       <div class="modal-header">
         <div class="modal-title" id="serverModalTitle">添加算力</div>
-        <div class="action-row">
+        <div class="action-row" style="gap:10px;">
+          <label class="switch" id="srvOccHeaderGroup" style="font-size:12px;margin:0;" data-tip="客机空闲时自动保活，有训练任务时自动释放">
+            <input type="checkbox" id="srvOccEnabled" checked />
+            <span class="switch-track"></span>
+            <span>空闲保活</span>
+          </label>
           <button type="submit" form="serverForm" class="btn btn-sm btn-primary" id="serverModalSaveBtn">保存</button>
           <button type="button" class="btn btn-sm btn-primary" id="colabModalBindBtn" style="display:none;" disabled onclick="submitColabBindAccount()">完成绑定</button>
           <button class="modal-close" onclick="closeModal('serverModal')" title="关闭">&times;</button>
@@ -709,13 +714,6 @@
                 <select id="srvProxyId" style="flex:1;min-width:0;"></select>
                 <button type="button" class="btn btn-sm" onclick="openProxyModal()">管理代理</button>
               </div>
-            </div>
-            <div class="form-group full">
-              <label class="switch">
-                <input type="checkbox" id="srvOccEnabled" checked />
-                <span class="switch-track"></span>
-                <span>启用空闲占用守护（客机空闲时自动保活，有训练任务时自动释放）</span>
-              </label>
             </div>
             <div class="form-group full">
               <label>标签</label>
@@ -1105,6 +1103,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261214b"></script>
+  <script src="static/app.js?v=20261214c"></script>
 </body>
 </html>
