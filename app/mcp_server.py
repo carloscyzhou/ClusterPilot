@@ -67,12 +67,48 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "work_dir": {"type": "string", "default": "~/clusterpilot_tasks"},
                 "max_concurrent_tasks": {"type": "integer", "default": 2},
                 "release_at": {"type": "number", "description": "可选，服务器到期释放时间戳 (Unix 秒)"},
+                "release_in_minutes": {"type": "integer", "description": "可选，按剩余分钟数设置到期释放时间（例如 1440 表示 24 小时后到期，优先级低于 release_at）"},
                 "release_buffer_minutes": {"type": "integer", "default": 10, "description": "到期前安全缓冲时间(分钟)"},
+                "proxy_id": {"type": "integer", "description": "可选，绑定网络代理 ID（可用 list_proxies 查询）"},
+                "occupancy_enabled": {"type": "boolean", "default": True, "description": "是否启用空闲占用保活"},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "notes": {"type": "string", "default": ""},
             },
             "required": ["name", "host", "username"],
         },
+    },
+    {
+        "name": "update_server",
+        "description": "修改受管客机配置，包括到期释放时间（release_at / release_in_minutes / clear_release_at）、SSH 密码或密钥、代理（proxy_id / clear_proxy）、标签与备注等；修改租期后会自动重新评估任务队列。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "目标客机 ID"},
+                "name": {"type": "string"},
+                "host": {"type": "string"},
+                "port": {"type": "integer"},
+                "username": {"type": "string"},
+                "auth_type": {"type": "string", "enum": ["password", "key"]},
+                "password": {"type": "string"},
+                "ssh_private_key": {"type": "string"},
+                "ssh_key_passphrase": {"type": "string"},
+                "release_at": {"type": "number", "description": "新的到期释放时间戳 (Unix 秒)"},
+                "release_in_minutes": {"type": "integer", "description": "按剩余分钟数设置新的到期释放时间"},
+                "clear_release_at": {"type": "boolean", "default": False, "description": "设为 true 清除到期时间（改为无期限）"},
+                "release_buffer_minutes": {"type": "integer"},
+                "proxy_id": {"type": "integer", "description": "绑定指定代理 ID"},
+                "clear_proxy": {"type": "boolean", "default": False, "description": "设为 true 改为直连（取消代理）"},
+                "work_dir": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "notes": {"type": "string"},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
+        "name": "list_proxies",
+        "description": "列出已配置的网络代理（HTTP / SOCKS5），供 add_server 或 update_server 绑定 proxy_id。",
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "remove_server",
@@ -175,6 +211,15 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 },
             },
             "required": ["task_id", "action"],
+        },
+    },
+    {
+        "name": "delete_task",
+        "description": "删除指定训练任务（若正在运行会先自动停止）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "integer"}},
+            "required": ["task_id"],
         },
     },
     {
@@ -283,6 +328,17 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "start_colab_server",
+        "description": "重新开机拉起一台已停机的 Google Colab 算力实例。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "Colab 客机 ID"},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
         "name": "stop_colab_server",
         "description": "停机并释放一台 Google Colab 算力实例，立即停止扣除 Compute Units。",
         "inputSchema": {
@@ -372,7 +428,15 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         }
 
     if name == "add_server":
-        created = db.create_server(args)
+        import time as _time
+        payload = dict(args)
+        if not payload.get("release_at") and payload.get("release_in_minutes"):
+            payload["release_at"] = _time.time() + max(0, int(payload["release_in_minutes"])) * 60
+        if "occupancy_enabled" in payload:
+            base_occ = db.get_default_occupancy_config()
+            base_occ["enabled"] = bool(payload["occupancy_enabled"])
+            payload["occupancy_config"] = base_occ
+        created = db.create_server(payload)
         audit_actor(
             act,
             "server.create",
@@ -382,6 +446,37 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             detail=f"host={created['host']}:{created['port']}",
         )
         return {"ok": True, "server": created}
+
+    if name == "update_server":
+        import time as _time
+        sid = int(args["server_id"])
+        existing = db.get_server(sid)
+        if not existing:
+            return {"ok": False, "error": f"服务器 {sid} 不存在"}
+        updates = {k: v for k, v in args.items() if k != "server_id" and v is not None}
+        if not updates.get("release_at") and updates.get("release_in_minutes") is not None:
+            mins = int(updates.pop("release_in_minutes"))
+            if mins > 0:
+                updates["release_at"] = _time.time() + mins * 60
+            else:
+                updates["clear_release_at"] = True
+        updated = db.update_server(sid, updates)
+        if any(k in updates for k in ("host", "port", "username", "auth_type", "password", "ssh_private_key", "ssh_key_passphrase", "proxy_id", "clear_proxy")):
+            ssh_manager.close_server(sid)
+        if any(k in updates for k in ("release_at", "clear_release_at", "release_buffer_minutes")):
+            dispatch_queued_tasks()
+        audit_actor(
+            act,
+            "server.update",
+            target_type="server",
+            target_id=sid,
+            target_name=(updated or existing)["name"],
+            detail=",".join(sorted(updates.keys())),
+        )
+        return {"ok": True, "server": updated}
+
+    if name == "list_proxies":
+        return {"proxies": db.list_proxies()}
 
     if name == "remove_server":
         sid = int(args["server_id"])
@@ -482,6 +577,18 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             detail=f"fields={','.join(updates.keys())}",
         )
         return {"ok": True, "task": updated}
+
+    if name == "delete_task":
+        tid = int(args["task_id"])
+        task = db.get_task(tid)
+        if not task:
+            return {"ok": False, "error": f"任务 {tid} 不存在"}
+        if task["status"] in ("running", "paused"):
+            sched_control_task(tid, "stop")
+        cleanup_task_files(task, clean_remote=True)
+        db.delete_task(tid)
+        audit_actor(act, "task.delete", target_type="task", target_id=tid, target_name=task["name"])
+        return {"ok": True, "message": f"任务 {tid} 已删除"}
 
     if name == "control_task":
         tid = int(args["task_id"])
@@ -746,6 +853,34 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
                 db.update_colab_account(int(acc["id"]), {"last_error": str(exc)})
                 results.append({"id": acc["id"], "email": acc["email"], "error": str(exc)})
         return {"ok": True, "accounts": results}
+
+    if name == "start_colab_server":
+        import time as _time
+        from app.colab_manager import assign_colab_runtime
+
+        sid = int(args["server_id"])
+        srv = db.get_server(sid, include_password=True)
+        if not srv or srv.get("provider") != "colab":
+            return {"ok": False, "error": f"服务器 {sid} 不存在或不是 Colab 实例"}
+        acc = db.get_colab_account(int(srv["colab_account_id"]), include_secrets=True) if srv.get("colab_account_id") else None
+        if not acc:
+            return {"ok": False, "error": "关联的 Google 账号不存在"}
+        def _persist_cb(aid: int, tok: str, exp: float):
+            db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+        try:
+            rt = assign_colab_runtime(acc, srv.get("colab_accelerator") or "T4", bool(srv.get("colab_high_mem")), persist_cb=_persist_cb)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        updated = db.update_server(sid, {
+            "colab_endpoint": rt["endpoint"],
+            "colab_runtime_url": rt["proxy_url"],
+            "colab_runtime_token": rt["proxy_token"],
+            "colab_token_expires_at": rt["proxy_token_expires_at"],
+            "idle_since": _time.time(),
+            "last_error": "",
+        })
+        audit_actor(act, "colab.start", target_type="server", target_id=sid, target_name=srv["name"])
+        return {"ok": True, "server": updated}
 
     if name == "stop_colab_server":
         from app.colab_manager import unassign_colab_runtime

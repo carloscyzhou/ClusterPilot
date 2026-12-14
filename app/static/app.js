@@ -2289,26 +2289,95 @@ function renderDashboard() {
   const queued = (s.tasks_by_status && s.tasks_by_status.queued) || 0;
   const paused = (s.tasks_by_status && s.tasks_by_status.paused) || 0;
 
+  const onlineServers = (state.servers || []).filter((x) => x.status === "online");
+  let totalVramMb = 0;
+  let usedVramMb = 0;
+  let gpuUtilSum = 0;
+  let gpuCntLive = 0;
+  for (const srv of onlineServers) {
+    const gpus = (srv.last_metrics && srv.last_metrics.gpus) || [];
+    for (const g of gpus) {
+      totalVramMb += Number(g.mem_total_mb || 0);
+      usedVramMb += Number(g.mem_used_mb || 0);
+      gpuUtilSum += Number(g.util_percent || 0);
+      gpuCntLive += 1;
+    }
+  }
+  const avgGpuUtil = gpuCntLive ? Math.round(gpuUtilSum / gpuCntLive) : 0;
+  const totalVramGb = Math.round(totalVramMb / 1024);
+  const usedVramGb = Math.round(usedVramMb / 1024);
+  const onlinePct = s.servers_total ? Math.round((s.servers_online / s.servers_total) * 100) : 0;
+  const gpuAllocPct = s.gpus_total ? Math.round((s.gpus_allocated / s.gpus_total) * 100) : 0;
+  const completedCnt = (s.tasks_by_status && s.tasks_by_status.completed) || 0;
+  const failedCnt = (s.tasks_by_status && s.tasks_by_status.failed) || 0;
+  const taskDonePct = s.tasks_total ? Math.round((completedCnt / s.tasks_total) * 100) : 0;
+  const occPct = s.servers_online ? Math.round((s.occupancy_running_servers / s.servers_online) * 100) : 0;
+  const colabAccCnt = Number(s.colab_accounts_total || 0);
+  const colabCu = Number(s.colab_total_balance_cu || 0);
+
   document.getElementById("kpiGrid").innerHTML = `
-    <div class="kpi-card">
-      <div class="kpi-label">受管客机</div>
-      <div class="kpi-value">${s.servers_online} <span style="font-size:15px;color:var(--text-muted)">/ ${s.servers_total}</span></div>
-      <div class="kpi-sub">在线 ${s.servers_online} · 离线 ${s.servers_offline} · 已到期 ${s.servers_expired || 0}</div>
+    <div class="kpi-card" style="--kpi-accent:#34d399;">
+      <div class="kpi-top">
+        <span class="kpi-label">算力节点</span>
+        <span class="kpi-pill ${s.servers_offline > 0 ? "warn" : "ok"}">${s.servers_offline > 0 ? `${s.servers_offline} 离线` : "全部在线"}</span>
+      </div>
+      <div class="kpi-main">
+        <span class="kpi-value mono">${s.servers_online}</span>
+        <span class="kpi-unit">/ ${s.servers_total} 台</span>
+      </div>
+      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${onlinePct}%;"></div></div>
+      <div class="kpi-foot">
+        <span>在线 ${s.servers_online} · 离线 ${s.servers_offline}</span>
+        <span>到期 ${s.servers_expired || 0}</span>
+      </div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">集群 GPU</div>
-      <div class="kpi-value">${s.gpus_free} <span style="font-size:15px;color:var(--text-muted)">空闲 / ${s.gpus_total}</span></div>
-      <div class="kpi-sub">已分配训练卡 ${s.gpus_allocated} 张</div>
+
+    <div class="kpi-card" style="--kpi-accent:#38bdf8;">
+      <div class="kpi-top">
+        <span class="kpi-label">集群 GPU</span>
+        <span class="kpi-pill info">算力 ${avgGpuUtil}%</span>
+      </div>
+      <div class="kpi-main">
+        <span class="kpi-value mono">${s.gpus_free}</span>
+        <span class="kpi-unit">空闲 / ${s.gpus_total} 卡</span>
+      </div>
+      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${gpuAllocPct}%;"></div></div>
+      <div class="kpi-foot">
+        <span>已分配 ${s.gpus_allocated} 卡</span>
+        <span class="mono">显存 ${usedVramGb}/${totalVramGb}G</span>
+      </div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">训练任务</div>
-      <div class="kpi-value">${running} <span style="font-size:15px;color:var(--text-muted)">运行中</span></div>
-      <div class="kpi-sub">排队 ${queued} · 暂停 ${paused} · 总计 ${s.tasks_total}</div>
+
+    <div class="kpi-card" style="--kpi-accent:#60a5fa;">
+      <div class="kpi-top">
+        <span class="kpi-label">训练任务</span>
+        <span class="kpi-pill ${running > 0 ? "ok" : queued > 0 ? "warn" : ""}">${running > 0 ? "执行中" : queued > 0 ? `排队 ${queued}` : "空闲"}</span>
+      </div>
+      <div class="kpi-main">
+        <span class="kpi-value mono">${running}</span>
+        <span class="kpi-unit">运行中 · 排队 ${queued}</span>
+      </div>
+      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${taskDonePct}%;"></div></div>
+      <div class="kpi-foot">
+        <span>完成 ${completedCnt} · 失败 ${failedCnt}</span>
+        <span>暂停 ${paused} · 共 ${s.tasks_total}</span>
+      </div>
     </div>
-    <div class="kpi-card">
-      <div class="kpi-label">空闲占用保活</div>
-      <div class="kpi-value">${s.occupancy_running_servers} <span style="font-size:15px;color:var(--text-muted)">台运行中</span></div>
-      <div class="kpi-sub">新任务下发或到期时自动停止</div>
+
+    <div class="kpi-card" style="--kpi-accent:#a78bfa;">
+      <div class="kpi-top">
+        <span class="kpi-label">保活与 Colab</span>
+        <span class="kpi-pill ${colabAccCnt > 0 ? "purple" : ""}">${colabAccCnt > 0 ? `${colabCu.toFixed(1)} CU` : "本地保活"}</span>
+      </div>
+      <div class="kpi-main">
+        <span class="kpi-value mono">${s.occupancy_running_servers}</span>
+        <span class="kpi-unit">台保活中</span>
+      </div>
+      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${occPct}%;"></div></div>
+      <div class="kpi-foot">
+        <span>${colabAccCnt > 0 ? `Colab ${colabAccCnt} 账号` : "未绑定 Colab"}</span>
+        <span>任务下发自动让卡</span>
+      </div>
     </div>
   `;
 
