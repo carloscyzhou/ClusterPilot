@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261215g" />
+  <link rel="stylesheet" href="static/styles.css?v=20261215h" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -812,22 +812,18 @@
               <label>远程工作目录</label>
               <input type="text" id="srvWorkDir" value="~/clusterpilot_tasks" />
             </div>
-            <div class="form-group full">
+            <div class="form-group">
               <label>网络代理</label>
               <div class="proxy-select-row">
                 <select id="srvProxyId" style="flex:1;min-width:0;"></select>
-                <button type="button" class="btn btn-sm" onclick="openProxyModal()">管理代理</button>
+                <button type="button" class="btn btn-sm" onclick="openProxyModal()">管理</button>
               </div>
             </div>
-            <div class="form-group full">
-              <label>标签</label>
-              <input type="text" id="srvTags" placeholder="A100, 实验室, 8卡" />
-            </div>
-            <div class="form-group full" id="srvOwnerRow" style="display:none;">
+            <div class="form-group" id="srvOwnerRow" style="display:none;">
               <label>创建人</label>
               <div class="ss-wrap ss-full" id="srvOwnerSelect"></div>
             </div>
-            <div class="form-group full" id="srvGroupsRow" style="display:none;">
+            <div class="form-group" id="srvGroupsRow" style="display:none;">
               <label>分配到资源组</label>
               <div class="ss-wrap ss-full" id="srvGroupsSelect"></div>
             </div>
@@ -1294,6 +1290,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261215g"></script>
+  <script src="static/app.js?v=20261215h"></script>
 </body>
 </html>

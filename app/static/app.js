@@ -2588,7 +2588,7 @@ function renderResourceGroupsGrid() {
         "暂无成员",
         (m) => `<span class="rg-pill" data-tip="${esc(m.display_name || m.username)}">${esc(m.display_name || m.username)}</span>`,
         (m) => `<div class="tip-vitem"><span>${esc(m.display_name || m.username)}</span></div>`,
-        3
+        4
       );
       const srvsHtml = renderLimitedPills(
         g.server_ids || [],
@@ -2605,7 +2605,7 @@ function renderResourceGroupsGrid() {
           const name = s ? s.name : `#${id}`;
           return `<div class="tip-vitem"><span class="rg-dot ${on ? "on" : ""}"></span><span style="color:${on ? "#e2e8f0" : "#94a3b8"};">${esc(name)}</span><span style="margin-left:auto;font-size:11px;color:${on ? "#34d399" : "#94a3b8"};">${on ? "在线" : "离线"}</span></div>`;
         },
-        3
+        4
       );
       const colabsHtml = renderLimitedPills(
         g.colab_account_ids || [],
@@ -4327,7 +4327,6 @@ async function openServerModal(serverId = null) {
     populateProxySelect(s.proxy_id || "");
     const occEn = document.getElementById("srvOccEnabled");
     if (occEn) occEn.checked = s.occupancy_config ? s.occupancy_config.enabled !== false : true;
-    document.getElementById("srvTags").value = (s.tags || []).join(", ");
     document.getElementById("srvNotes").value = s.notes || "";
     setServerAuthType(s.auth_type || "password");
     const ownerRow = document.getElementById("srvOwnerRow");
@@ -4413,7 +4412,6 @@ async function submitServerForm(e) {
       work_dir: document.getElementById("srvWorkDir").value.trim() || "~/clusterpilot_tasks",
       release_buffer_minutes: Number(document.getElementById("srvReleaseBuffer").value || 10),
       expiry_reminder_hours: (document.getElementById("srvReminderEnabled") && document.getElementById("srvReminderEnabled").checked) ? [..._srvReminderHours] : [],
-      tags: document.getElementById("srvTags").value.split(",").map((x) => x.trim()).filter(Boolean),
       notes: document.getElementById("srvNotes").value.trim(),
       occupancy_enabled: document.getElementById("srvOccEnabled") ? document.getElementById("srvOccEnabled").checked : true,
     };

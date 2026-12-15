@@ -420,7 +420,7 @@ def update_user(
         else:
             oid = updates.get("owner_user_id")
             if oid is not None:
-                owner_u = db.get_user_by_id(int(oid))
+                owner_u = db.get_user(int(oid))
                 if not owner_u:
                     raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
                 updates["owner_user_id"] = int(owner_u["id"])
@@ -625,7 +625,7 @@ def update_proxy_endpoint(
         else:
             oid = updates.get("owner_user_id")
             if oid is not None:
-                owner_u = db.get_user_by_id(int(oid))
+                owner_u = db.get_user(int(oid))
                 if not owner_u:
                     raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
                 updates["owner_user_id"] = int(owner_u["id"])
@@ -834,7 +834,7 @@ async def update_server(
         else:
             oid = updates.get("owner_user_id")
             if oid is not None:
-                owner_u = db.get_user_by_id(int(oid))
+                owner_u = db.get_user(int(oid))
                 if not owner_u:
                     raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
                 updates["owner_user_id"] = int(owner_u["id"])
@@ -1307,7 +1307,7 @@ async def update_task(
         else:
             oid = updates.get("owner_user_id")
             if oid is not None:
-                owner_u = db.get_user_by_id(int(oid))
+                owner_u = db.get_user(int(oid))
                 if not owner_u:
                     raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
                 updates["owner_user_id"] = int(owner_u["id"])
@@ -1897,7 +1897,7 @@ async def update_colab_account_api(
     if is_admin and "owner_user_id" in payload:
         oid = payload.get("owner_user_id")
         if oid:
-            ou = db.get_user_by_id(int(oid))
+            ou = db.get_user(int(oid))
             if not ou:
                 raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
             updates["owner_user_id"] = int(ou["id"])
