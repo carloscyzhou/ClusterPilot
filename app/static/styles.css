@@ -934,7 +934,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
   background: rgba(59, 130, 246, 0.14);
   border-color: rgba(59, 130, 246, 0.35);
   color: #93c5fd;
-  cursor: help;
+  cursor: default;
 }
 .rg-dot {
   width: 6px;
@@ -948,11 +948,23 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 .ss-wrap {
   position: relative;
   display: inline-block;
-  min-width: 145px;
+  width: 185px;
+  flex-shrink: 0;
 }
 .ss-wrap.ss-full {
   display: block;
   width: 100%;
+}
+.ss-wrap:not(.ss-full) .ss-trigger {
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.rel-dur-grid .input-unit-box {
+  height: 38px;
 }
 .ss-trigger {
   width: 100%;

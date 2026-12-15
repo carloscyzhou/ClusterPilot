@@ -776,9 +776,12 @@ async def create_server(
             raise HTTPException(status_code=400, detail="密码登录模式必须提供 SSH 密码")
     try:
         srv_data = payload.model_dump()
+        group_ids = srv_data.pop("group_ids", None)
         srv_data["owner_user_id"] = int(user["id"])
         srv_data["owner_username"] = user["username"]
         server = db.create_server(srv_data)
+        if user.get("role") == "admin" and group_ids is not None:
+            db.set_server_groups(int(server["id"]), [int(g) for g in group_ids])
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail=f"服务器名称 '{payload.name}' 已存在")
     audit_web(
@@ -861,10 +864,13 @@ async def update_server(
     if endpoint_changed:
         updates["env_status"] = "pending"
         updates["env_message"] = ""
+    group_ids = updates.pop("group_ids", None)
     try:
         updated = db.update_server(server_id, updates)
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="服务器名称冲突")
+    if user.get("role") == "admin" and group_ids is not None:
+        db.set_server_groups(server_id, [int(g) for g in group_ids])
     if any(k in updates for k in ("host", "port", "username", "auth_type", "password", "ssh_private_key", "ssh_key_passphrase", "clear_ssh_passphrase", "proxy_id", "clear_proxy", "use_proxy", "proxy_url")):
         ssh_manager.close_server(server_id)
     audit_web(
@@ -1588,6 +1594,10 @@ async def list_colab_accounts_api(user: Dict[str, Any] = Depends(get_current_use
     vis = db.get_visible_colab_account_ids_for_user(user)
     if vis is not None:
         accounts = [a for a in accounts if int(a["id"]) in vis]
+    users_by_id = {int(u["id"]): u for u in db.list_users()}
+    for a in accounts:
+        ou = users_by_id.get(int(a.get("owner_user_id") or 0))
+        a["owner_display_name"] = (ou.get("display_name") or ou.get("username")) if ou else (a.get("owner_username") or "")
     return {"accounts": accounts}
 
 

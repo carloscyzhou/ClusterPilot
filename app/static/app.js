@@ -1557,7 +1557,12 @@ function syncTaskServerFilterOptions() {
     const isAdmin = !!(state.user && state.user.role === "admin");
     userWrap.style.display = isAdmin ? "inline-block" : "none";
     if (isAdmin) {
+      if (!state.users && !state._loadingUsers) {
+        state._loadingUsers = true;
+        api("/api/users").then((u) => { state.users = u || []; syncTaskServerFilterOptions(); syncAuditUserFilter(); }).catch(() => {}).finally(() => { state._loadingUsers = false; });
+      }
       const userMap = new Map();
+      (state.users || []).forEach((u) => userMap.set(u.username, u.display_name || u.username));
       (state.tasks || []).forEach((t) => {
         if (t.created_by_username && !userMap.has(t.created_by_username)) {
           userMap.set(t.created_by_username, t.created_by_display_name || t.created_by_username);
@@ -1567,11 +1572,15 @@ function syncTaskServerFilterOptions() {
         .sort((a, b) => a[1].localeCompare(b[1]))
         .map(([uname, dname]) => ({ value: uname, label: dname, sub: dname !== uname ? uname : "" }));
       renderSearchSelect("ssTaskUser", {
-        multiple: false,
+        multiple: true,
         placeholder: "全部用户",
-        options: [{ value: "", label: "全部用户" }, ...userOpts],
-        value: state.taskUserFilter || "",
-        onChange: (v) => setTaskUserFilter(v),
+        options: userOpts,
+        values: state.taskUserFilters || [],
+        onChange: (vals) => {
+          state.taskUserFilters = vals || [];
+          state.taskVisibleLimit = 30;
+          renderTasks();
+        },
       });
     }
   }
@@ -1588,11 +1597,15 @@ function syncTaskServerFilterOptions() {
       sub: s.host || "",
     }));
     renderSearchSelect("ssTaskServer", {
-      multiple: false,
+      multiple: true,
       placeholder: "全部算力 / 资源组",
-      options: [{ value: "", label: "全部算力 / 资源组" }, ...rgOpts, ...srvOpts],
-      value: state.taskServerFilter || "",
-      onChange: (v) => setTaskServerFilter(v),
+      options: [...rgOpts, ...srvOpts],
+      values: state.taskServerFilters || [],
+      onChange: (vals) => {
+        state.taskServerFilters = vals || [];
+        state.taskVisibleLimit = 30;
+        renderTasks();
+      },
     });
   }
 }
@@ -1619,20 +1632,24 @@ function setTaskUserFilter(val) {
 function getFilteredTasks() {
   const isAdmin = !!(state.user && state.user.role === "admin");
   const curUser = state.user ? state.user.username : "";
+  const uFilters = state.taskUserFilters || [];
+  const sFilters = state.taskServerFilters || [];
   return (state.tasks || []).filter((t) => {
     if (!isAdmin && curUser && t.created_by_username !== curUser) return false;
-    if (isAdmin && state.taskUserFilter && t.created_by_username !== state.taskUserFilter) return false;
+    if (isAdmin && uFilters.length && !uFilters.includes(t.created_by_username)) return false;
     if (state.taskFilter && t.status !== state.taskFilter) return false;
-    if (state.taskServerFilter) {
+    if (sFilters.length) {
       const sid = String(t.assigned_server_id || t.server_id || "");
-      if (state.taskServerFilter.startsWith("rg:")) {
-        const gid = Number(state.taskServerFilter.slice(3));
-        const grp = (state.resourceGroups || []).find((g) => g.id === gid);
-        const sids = new Set((grp && grp.server_ids) || []);
-        if (!sid || !sids.has(Number(sid))) return false;
-      } else if (sid !== state.taskServerFilter) {
-        return false;
-      }
+      const matched = sFilters.some((f) => {
+        if (f.startsWith("rg:")) {
+          const gid = Number(f.slice(3));
+          const grp = (state.resourceGroups || []).find((g) => g.id === gid);
+          const sids = new Set((grp && grp.server_ids) || []);
+          return sid && sids.has(Number(sid));
+        }
+        return sid === f;
+      });
+      if (!matched) return false;
     }
     return true;
   });
@@ -2139,25 +2156,47 @@ function renderAuditRowHtml(l) {
 
 function syncAuditUserFilter() {
   const wrap = document.getElementById("ssAuditUser");
-  if (!wrap) return;
-  const userMap = new Map();
-  (state.users || []).forEach((u) => userMap.set(u.username, u.display_name || u.username));
-  (state.auditLogs || []).forEach((l) => {
-    if (l.username && !userMap.has(l.username)) userMap.set(l.username, l.display_name || l.username);
-  });
-  const opts = Array.from(userMap.entries())
-    .sort((a, b) => a[1].localeCompare(b[1]))
-    .map(([uname, dname]) => ({ value: uname, label: dname, sub: dname !== uname ? uname : "" }));
-  renderSearchSelect("ssAuditUser", {
-    multiple: false,
-    placeholder: "全部操作人",
-    options: [{ value: "", label: "全部操作人" }, ...opts],
-    value: state.auditUserFilter || "",
-    onChange: (v) => {
-      state.auditUserFilter = v || "";
-      loadAuditLogs();
-    },
-  });
+  if (wrap) {
+    if (!state.users && !state._loadingUsers && state.user && state.user.role === "admin") {
+      state._loadingUsers = true;
+      api("/api/users").then((u) => { state.users = u || []; syncAuditUserFilter(); syncTaskServerFilterOptions(); }).catch(() => {}).finally(() => { state._loadingUsers = false; });
+    }
+    const userMap = new Map();
+    (state.users || []).forEach((u) => userMap.set(u.username, u.display_name || u.username));
+    (state.auditLogs || []).forEach((l) => {
+      if (l.username && !userMap.has(l.username)) userMap.set(l.username, l.display_name || l.username);
+    });
+    const opts = Array.from(userMap.entries())
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([uname, dname]) => ({ value: uname, label: dname, sub: dname !== uname ? uname : "" }));
+    renderSearchSelect("ssAuditUser", {
+      multiple: true,
+      placeholder: "全部操作人",
+      options: opts,
+      values: state.auditUserFilters || [],
+      onChange: (vals) => {
+        state.auditUserFilters = vals || [];
+        loadAuditLogs();
+      },
+    });
+  }
+  const srcWrap = document.getElementById("ssAuditSource");
+  if (srcWrap) {
+    renderSearchSelect("ssAuditSource", {
+      multiple: true,
+      placeholder: "全部来源",
+      options: [
+        { value: "web", label: "Web 控制台" },
+        { value: "mcp", label: "MCP 调用" },
+        { value: "system", label: "系统" },
+      ],
+      values: state.auditSourceFilters || [],
+      onChange: (vals) => {
+        state.auditSourceFilters = vals || [];
+        loadAuditLogs();
+      },
+    });
+  }
 }
 
 async function loadAuditLogs(silent = false, append = false) {
@@ -2172,8 +2211,8 @@ async function loadAuditLogs(silent = false, append = false) {
   }
 
   const params = new URLSearchParams();
-  const u = (state.auditUserFilter || "").trim();
-  const s = document.getElementById("auditFilterSource").value;
+  const u = (state.auditUserFilters || []).join(",");
+  const s = (state.auditSourceFilters || []).join(",");
   const a = document.getElementById("auditFilterAction").value.trim();
   if (u) params.set("username", u);
   if (s) params.set("source", s);
@@ -2247,14 +2286,20 @@ function renderSearchSelect(containerId, cfg) {
   let triggerInner = "";
   if (multiple) {
     const selOpts = options.filter((o) => selected.has(String(o.value)));
-    triggerInner = selOpts.length
-      ? selOpts
-          .map((o) => `<span class="ss-chip">${esc(o.label)}<span class="ss-chip-x" onclick="event.stopPropagation();ssToggleOpt('${containerId}','${esc(String(o.value))}')">&times;</span></span>`)
-          .join("")
-      : `<span style="color:var(--text-muted);">${esc(placeholder)}</span>`;
+    if (!selOpts.length) {
+      triggerInner = `<span style="color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;">${esc(placeholder)}</span>`;
+    } else if (!wrap.classList.contains("ss-full")) {
+      const tip = selOpts.map((o) => o.label).join("、");
+      const text = selOpts.length === 1 ? selOpts[0].label : `${selOpts[0].label} +${selOpts.length - 1}`;
+      triggerInner = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-tip="${esc(tip)}">${esc(text)}</span>`;
+    } else {
+      triggerInner = selOpts
+        .map((o) => `<span class="ss-chip">${esc(o.label)}<span class="ss-chip-x" onclick="event.stopPropagation();ssToggleOpt('${containerId}','${esc(String(o.value))}')">&times;</span></span>`)
+        .join("");
+    }
   } else {
     const found = options.find((o) => String(o.value) === selected);
-    triggerInner = `<span>${esc(found ? found.label : placeholder)}</span>`;
+    triggerInner = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(found ? found.label : placeholder)}</span>`;
   }
 
   const q = query.trim().toLowerCase();
@@ -2510,21 +2555,21 @@ function renderResourceGroupsGrid() {
   }
   const srvMap = Object.fromEntries((state.servers || []).map((s) => [s.id, s]));
   const colabMap = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a]));
-  const renderLimitedPills = (items, emptyText, renderOne, getLabel) => {
+  const renderLimitedPills = (items, emptyText, renderOne, getLabel, maxShow = 3) => {
     if (!items.length) return `<span style="color:var(--text-muted);font-size:12px;">${emptyText}</span>`;
-    const maxShow = 3;
     const shown = items.slice(0, maxShow).map(renderOne).join("");
     if (items.length <= maxShow) return shown;
     const allNames = items.map(getLabel).join("、");
-    return `${shown}<span class="rg-pill rg-pill-more" title="${esc(allNames)}">+${items.length - maxShow} ...</span>`;
+    return `${shown}<span class="rg-pill rg-pill-more" data-tip="${esc(allNames)}">+${items.length - maxShow} ...</span>`;
   };
   grid.innerHTML = groups
     .map((g) => {
       const membersHtml = renderLimitedPills(
         g.members || [],
         "暂无成员",
-        (m) => `<span class="rg-pill" title="${esc(m.display_name || m.username)}">${esc(m.display_name || m.username)}</span>`,
-        (m) => m.display_name || m.username
+        (m) => `<span class="rg-pill" data-tip="${esc(m.display_name || m.username)}">${esc(m.display_name || m.username)}</span>`,
+        (m) => m.display_name || m.username,
+        3
       );
       const srvsHtml = renderLimitedPills(
         g.server_ids || [],
@@ -2533,9 +2578,10 @@ function renderResourceGroupsGrid() {
           const s = srvMap[id];
           const on = s && s.status === "online";
           const name = s ? s.name : `#${id}`;
-          return `<span class="rg-pill" title="${esc(name)}"><span class="rg-dot ${on ? "on" : ""}"></span>${esc(name)}</span>`;
+          return `<span class="rg-pill" data-tip="${esc(name)}"><span class="rg-dot ${on ? "on" : ""}"></span>${esc(name)}</span>`;
         },
-        (id) => (srvMap[id] ? srvMap[id].name : `#${id}`)
+        (id) => (srvMap[id] ? srvMap[id].name : `#${id}`),
+        3
       );
       const colabsHtml = renderLimitedPills(
         g.colab_account_ids || [],
@@ -2543,9 +2589,10 @@ function renderResourceGroupsGrid() {
         (id) => {
           const a = colabMap[id];
           const name = a ? a.email : `Colab #${id}`;
-          return `<span class="rg-pill" title="${esc(name)}">${esc(name)}</span>`;
+          return `<span class="rg-pill" style="max-width:175px;" data-tip="${esc(name)}">${esc(name)}</span>`;
         },
-        (id) => (colabMap[id] ? colabMap[id].email : `Colab #${id}`)
+        (id) => (colabMap[id] ? colabMap[id].email : `Colab #${id}`),
+        2
       );
       return `
       <div class="rg-card">
@@ -2822,19 +2869,62 @@ function setDashboardScopeFilter(val) {
   renderDashboard();
 }
 
+function filterResourcesByScopes(items, scopes, kind) {
+  if (!scopes || !scopes.length) return items || [];
+  const uid = state.user ? state.user.id : null;
+  const grpServerIds = new Set();
+  const grpColabIds = new Set();
+  scopes.forEach((sc) => {
+    if (sc.startsWith("group:")) {
+      const gid = Number(sc.slice(6));
+      const grp = (state.resourceGroups || []).find((g) => g.id === gid);
+      if (grp) {
+        (grp.server_ids || []).forEach((id) => grpServerIds.add(id));
+        (grp.colab_account_ids || []).forEach((id) => grpColabIds.add(id));
+      }
+    }
+  });
+  const wantMine = scopes.includes("mine");
+  return (items || []).filter((x) => {
+    if (kind === "server") {
+      return (wantMine && uid && x.owner_user_id === uid) || grpServerIds.has(x.id);
+    }
+    if (kind === "colab") {
+      return (wantMine && uid && x.owner_user_id === uid) || grpColabIds.has(x.id);
+    }
+    if (kind === "task") {
+      return (wantMine && uid && x.created_by_user_id === uid) || grpServerIds.has(x.assigned_server_id) || grpServerIds.has(x.server_id);
+    }
+    return true;
+  });
+}
+
 function syncDashboardScopeOptions() {
   const groups = state.resourceGroups || [];
   const opts = [
-    { value: "all", label: "全部可见资源" },
     { value: "mine", label: "仅我的资源" },
     ...groups.map((g) => ({ value: `group:${g.id}`, label: `资源组: ${g.name}` })),
   ];
   renderSearchSelect("ssDashboardScope", {
-    multiple: false,
+    multiple: true,
     placeholder: "全部可见资源",
     options: opts,
-    value: state.dashboardScopeFilter || "all",
-    onChange: (val) => setDashboardScopeFilter(val),
+    values: state.dashboardScopes || [],
+    onChange: (vals) => {
+      state.dashboardScopes = vals || [];
+      renderDashboard();
+    },
+  });
+  renderSearchSelect("ssServersScope", {
+    multiple: true,
+    placeholder: "全部可见算力",
+    options: opts,
+    values: state.serversScopes || [],
+    onChange: (vals) => {
+      state.serversScopes = vals || [];
+      renderServersTable();
+      renderColabModalContent();
+    },
   });
 }
 
@@ -2850,33 +2940,20 @@ function setDashboardProviderFilter(mode) {
 function renderDashboard() {
   const s = state.summary;
   if (!s) return;
-  const scope = state.dashboardScope || "all";
-  let scopedServers = state.servers || [];
-  let scopedColabs = state.colabAccounts || [];
-  let scopedTasks = state.tasks || [];
-  if (scope === "mine" && state.user) {
-    const uid = state.user.id;
-    scopedServers = scopedServers.filter((x) => x.owner_user_id === uid);
-    scopedColabs = scopedColabs.filter((x) => x.owner_user_id === uid);
-    scopedTasks = scopedTasks.filter((t) => t.created_by_user_id === uid);
-  } else if (scope.startsWith("group:")) {
-    const gid = Number(scope.slice(6));
-    const grp = (state.resourceGroups || []).find((g) => g.id === gid);
-    const sids = new Set((grp && grp.server_ids) || []);
-    const cids = new Set((grp && grp.colab_account_ids) || []);
-    scopedServers = scopedServers.filter((x) => sids.has(x.id));
-    scopedColabs = scopedColabs.filter((x) => cids.has(x.id));
-    scopedTasks = scopedTasks.filter((t) => sids.has(t.assigned_server_id) || sids.has(t.server_id));
-  }
+  const scopes = state.dashboardScopes || [];
+  const hasScope = scopes.length > 0;
+  const scopedServers = hasScope ? filterResourcesByScopes(state.servers, scopes, "server") : (state.servers || []);
+  const scopedColabs = hasScope ? filterResourcesByScopes(state.colabAccounts, scopes, "colab") : (state.colabAccounts || []);
+  const scopedTasks = hasScope ? filterResourcesByScopes(state.tasks, scopes, "task") : (state.tasks || []);
 
   const serversTotal = scopedServers.length;
   const serversOnline = scopedServers.filter((x) => x.status === "online").length;
   const serversOffline = serversTotal - serversOnline;
   const expSoon = scopedServers.filter((x) => x.is_expiring_soon).length;
 
-  const running = scope === "all" ? ((s.tasks_by_status && s.tasks_by_status.running) || 0) : scopedTasks.filter((t) => t.status === "running").length;
-  const queued = scope === "all" ? ((s.tasks_by_status && s.tasks_by_status.queued) || 0) : scopedTasks.filter((t) => t.status === "queued").length;
-  const paused = scope === "all" ? ((s.tasks_by_status && s.tasks_by_status.paused) || 0) : scopedTasks.filter((t) => t.status === "paused").length;
+  const running = !hasScope ? ((s.tasks_by_status && s.tasks_by_status.running) || 0) : scopedTasks.filter((t) => t.status === "running").length;
+  const queued = !hasScope ? ((s.tasks_by_status && s.tasks_by_status.queued) || 0) : scopedTasks.filter((t) => t.status === "queued").length;
+  const paused = !hasScope ? ((s.tasks_by_status && s.tasks_by_status.paused) || 0) : scopedTasks.filter((t) => t.status === "paused").length;
 
   const onlineServers = scopedServers.filter((x) => x.status === "online");
   let totalVramMb = 0;
@@ -2904,10 +2981,10 @@ function renderDashboard() {
   const gpuAllocPct = gpusTotal ? Math.round((gpusAllocated / gpusTotal) * 100) : 0;
   const activeTotal = running + queued + paused;
   const taskRunPct = activeTotal ? Math.round((running / activeTotal) * 100) : 0;
-  const colabAccCnt = scope === "all" ? Number(s.colab_accounts_total || 0) : scopedColabs.length;
-  const colabCu = scope === "all" ? Number(s.colab_total_balance_cu || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.ccu_balance || 0), 0);
-  const colabRate = scope === "all" ? Number(s.colab_total_rate_hourly || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.ccu_rate_hourly || 0), 0);
-  const colabInsts = scope === "all" ? Number(s.colab_active_assignments || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.active_assignments || 0), 0);
+  const colabAccCnt = !hasScope ? Number(s.colab_accounts_total || 0) : scopedColabs.length;
+  const colabCu = !hasScope ? Number(s.colab_total_balance_cu || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.current_balance || a.ccu_balance || 0), 0);
+  const colabRate = !hasScope ? Number(s.colab_total_rate_hourly || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.consumption_rate_hourly || a.ccu_rate_hourly || 0), 0);
+  const colabInsts = !hasScope ? Number(s.colab_active_assignments || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.assignments_count || a.active_assignments || 0), 0);
 
   document.getElementById("kpiGrid").innerHTML = `
     <div class="kpi-card" style="--kpi-accent:#34d399;">
@@ -3047,16 +3124,9 @@ function renderDashboard() {
 
   const grid = document.getElementById("dashboardServers");
   const provFilter = state.dashboardProviderFilter || "all";
-  const scopeFilter = state.dashboardScopeFilter || "all";
-  const curUid = state.user ? Number(state.user.id) : 0;
-  const visibleServers = state.servers.filter((srv) => {
+  const visibleServers = scopedServers.filter((srv) => {
     if (provFilter === "ssh" && (srv.provider || "ssh") === "colab") return false;
     if (provFilter === "colab" && srv.provider !== "colab") return false;
-    if (scopeFilter === "mine" && Number(srv.owner_user_id || 0) !== curUid) return false;
-    if (scopeFilter.startsWith("group:")) {
-      const gid = Number(scopeFilter.slice(6));
-      if (!(srv.group_ids || []).includes(gid)) return false;
-    }
     return true;
   });
   if (!visibleServers.length) {
@@ -3350,14 +3420,15 @@ function bindServerDragHandlers(tbody) {
 
 function renderServersTable() {
   const tbody = document.getElementById("serversTableBody");
-  const sshServers = state.servers.filter((s) => (s.provider || "ssh") !== "colab");
+  const allSsh = state.servers.filter((s) => (s.provider || "ssh") !== "colab");
+  const sshServers = filterResourcesByScopes(allSsh, state.serversScopes || [], "server");
   const sumEl = document.getElementById("sshNodesSummary");
   if (sumEl) {
     const onlineCnt = sshServers.filter((s) => s.status === "online").length;
     sumEl.textContent = `${onlineCnt}/${sshServers.length} 在线`;
   }
   if (!sshServers.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无客机节点，点击右上角「+ 添加算力」添加</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">暂无匹配的客机节点</td></tr>`;
     return;
   }
   const gripSvg = `<svg viewBox="0 0 16 16"><circle cx="5" cy="3.5" r="1.3"/><circle cx="11" cy="3.5" r="1.3"/><circle cx="5" cy="8" r="1.3"/><circle cx="11" cy="8" r="1.3"/><circle cx="5" cy="12.5" r="1.3"/><circle cx="11" cy="12.5" r="1.3"/></svg>`;
@@ -3375,10 +3446,11 @@ function renderServersTable() {
             <span class="drag-handle" title="拖动调整客机顺序">${gripSvg}</span>
             <div>
               <div style="font-weight:600;">${esc(s.name)}${s.use_proxy ? ` <span class="badge badge-purple" style="min-width:40px;height:18px;line-height:18px;font-size:10px;margin-left:4px;" data-tip="代理: ${esc(s.proxy_name || "自定义")} (${esc(s.proxy_url || "系统代理")})">${esc(s.proxy_name || "代理")}</span>` : ""}</div>
-              <div class="mono" style="color:var(--text-muted);font-size:11px;">${esc(s.username)}@${esc(s.host)}:${s.port} · 创建人 ${esc(s.owner_display_name || s.owner_username || "未分配")}</div>
+              <div class="mono" style="color:var(--text-muted);font-size:11px;">${esc(s.username)}@${esc(s.host)}:${s.port}</div>
             </div>
           </div>
         </td>
+        <td style="font-size:12.5px;color:var(--text-muted);">${esc(s.owner_display_name || s.owner_username || "-")}</td>
         <td>${badgeHtml(s.status)}</td>
         <td>${envBadgeHtml(s)}</td>
         <td>${releaseCell}</td>
@@ -4213,8 +4285,9 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvNotes").value = s.notes || "";
     setServerAuthType(s.auth_type || "password");
     const ownerRow = document.getElementById("srvOwnerRow");
+    const groupsRow = document.getElementById("srvGroupsRow");
+    const isAdmin = !!(state.user && state.user.role === "admin");
     if (ownerRow) {
-      const isAdmin = !!(state.user && state.user.role === "admin");
       ownerRow.style.display = isAdmin ? "block" : "none";
       if (isAdmin) {
         if (!state.users) state.users = await api("/api/users").catch(() => []);
@@ -4226,9 +4299,36 @@ async function openServerModal(serverId = null) {
         });
       }
     }
+    if (groupsRow) {
+      groupsRow.style.display = isAdmin ? "block" : "none";
+      if (isAdmin) {
+        if (!state.resourceGroups) await loadResourceGroups();
+        const assignedGids = (state.resourceGroups || []).filter((g) => (g.server_ids || []).includes(s.id)).map((g) => String(g.id));
+        renderSearchSelect("srvGroupsSelect", {
+          multiple: true,
+          placeholder: "搜索并分配资源组...",
+          options: (state.resourceGroups || []).map((g) => ({ value: String(g.id), label: g.name })),
+          values: assignedGids,
+        });
+      }
+    }
   } else {
     const ownerRow = document.getElementById("srvOwnerRow");
     if (ownerRow) ownerRow.style.display = "none";
+    const groupsRow = document.getElementById("srvGroupsRow");
+    const isAdmin = !!(state.user && state.user.role === "admin");
+    if (groupsRow) {
+      groupsRow.style.display = isAdmin ? "block" : "none";
+      if (isAdmin) {
+        if (!state.resourceGroups) await loadResourceGroups();
+        renderSearchSelect("srvGroupsSelect", {
+          multiple: true,
+          placeholder: "搜索并分配资源组...",
+          options: (state.resourceGroups || []).map((g) => ({ value: String(g.id), label: g.name })),
+          values: [],
+        });
+      }
+    }
     if (switchWrap) switchWrap.style.display = "block";
     setAddComputeTab("ssh");
     document.getElementById("serverModalTitle").textContent = "添加算力";
@@ -4275,6 +4375,10 @@ async function submitServerForm(e) {
     if (sid && ownerRow && ownerRow.style.display !== "none" && state.user && state.user.role === "admin") {
       const ov = ssGetValues("srvOwnerSelect");
       payload.owner_user_id = ov ? Number(ov) : null;
+    }
+    const groupsRow = document.getElementById("srvGroupsRow");
+    if (groupsRow && groupsRow.style.display !== "none" && state.user && state.user.role === "admin") {
+      payload.group_ids = ssGetValues("srvGroupsSelect").map(Number).filter(Boolean);
     }
     const proxyVal = document.getElementById("srvProxyId").value;
     if (proxyVal) {
@@ -5034,7 +5138,8 @@ async function loadColabAccounts() {
 function populateTaskColabAccounts(selectedId = "") {
   const sel = document.getElementById("taskColabAccountId");
   if (!sel) return;
-  const accounts = state.colabAccounts || [];
+  const allAccounts = state.colabAccounts || [];
+  const accounts = filterResourcesByScopes(allAccounts, state.serversScopes || [], "colab");
   sel.innerHTML =
     `<option value="">自动择优（按余额最高账号）</option>` +
     accounts
@@ -5055,7 +5160,8 @@ function toggleColabAccountRow(accountId) {
 function renderColabModalContent() {
   const tbody = document.getElementById("colabAccountsTableBody");
   const bindProxySel = document.getElementById("colabBindProxyId");
-  const accounts = state.colabAccounts || [];
+  const allAccounts = state.colabAccounts || [];
+  const accounts = filterResourcesByScopes(allAccounts, state.serversScopes || [], "colab");
   const proxies = state.proxies || [];
   if (!state.expandedColabAccounts) state.expandedColabAccounts = new Set();
 
@@ -5076,7 +5182,7 @@ function renderColabModalContent() {
 
   if (!tbody) return;
   if (!accounts.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">暂未绑定 Google Colab 账号，点击右上角「+ 添加算力」选择 Google Colab 即可绑定</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无匹配的 Google Colab 账号</td></tr>`;
     return;
   }
   tbody.innerHTML = accounts
@@ -5116,7 +5222,7 @@ function renderColabModalContent() {
               })
               .join("")}</div>`
           : `<div style="font-size:12px;color:var(--text-muted);">当前该账号下无运行中的 Colab 实例（创建任务时选择「Google Colab 算力」即可按需自动拉起）。</div>`;
-        subRowHtml = `<tr class="colab-inst-subrow"><td colspan="6">${instHtml}</td></tr>`;
+        subRowHtml = `<tr class="colab-inst-subrow"><td colspan="7">${instHtml}</td></tr>`;
       }
 
       return `
@@ -5129,6 +5235,7 @@ function renderColabModalContent() {
           </div>
           ${a.last_error ? `<div style="font-size:11px;color:#f87171;padding-left:18px;" class="truncate" data-full="${esc(a.last_error)}">${esc(a.last_error)}</div>` : ""}
         </td>
+        <td style="font-size:12.5px;color:var(--text-muted);">${esc(a.owner_display_name || a.owner_username || "-")}</td>
         <td class="mono" style="color:${balColor};font-weight:600;">${bal} CU</td>
         <td class="mono">${rate} /hr</td>
         <td class="mono">${Math.max(cnt, insts.filter((x) => x.status === "online").length)} 台</td>
@@ -5202,7 +5309,8 @@ async function refreshColabAccount(accountId) {
 }
 
 async function refreshAllColabAccounts() {
-  const accounts = state.colabAccounts || [];
+  const allAccounts = state.colabAccounts || [];
+  const accounts = filterResourcesByScopes(allAccounts, state.serversScopes || [], "colab");
   for (const a of accounts) {
     try {
       await api(`/api/colab/accounts/${a.id}/refresh`, { method: "POST" });

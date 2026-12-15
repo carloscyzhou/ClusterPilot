@@ -39,6 +39,7 @@ class ServerCreate(BaseModel):
     proxy_url: str = Field(default="", max_length=500)
     occupancy_enabled: Optional[bool] = None
     occupancy_config: Optional[OccupancyConfig] = None
+    group_ids: Optional[List[int]] = None
 
 
 class ServerUpdate(BaseModel):
@@ -60,12 +61,14 @@ class ServerUpdate(BaseModel):
     tags: Optional[List[str]] = None
     notes: Optional[str] = None
     owner_user_id: Optional[int] = None
+    group_ids: Optional[List[int]] = None
     proxy_id: Optional[int] = None
     clear_proxy: bool = False
     use_proxy: Optional[bool] = None
     proxy_url: Optional[str] = Field(default=None, max_length=500)
     occupancy_enabled: Optional[bool] = None
     occupancy_config: Optional[OccupancyConfig] = None
+    group_ids: Optional[List[int]] = None
 
 
 class ProxyCreate(BaseModel):

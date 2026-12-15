@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261215d" />
+  <link rel="stylesheet" href="static/styles.css?v=20261215e" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -177,6 +177,7 @@
           <h1 class="page-title">算力管理</h1>
         </div>
         <div class="header-actions">
+          <div class="ss-wrap" id="ssServersScope" style="width:185px;"></div>
           <button class="btn" onclick="openProxyModal()">代理管理</button>
           <button class="btn btn-primary" onclick="openServerModal()">+ 添加算力</button>
         </div>
@@ -197,6 +198,7 @@
                 <thead>
                   <tr>
                     <th>名称 / 地址</th>
+                    <th>创建人</th>
                     <th>状态</th>
                     <th>环境</th>
                     <th>剩余时间</th>
@@ -206,7 +208,7 @@
                   </tr>
                 </thead>
                 <tbody id="serversTableBody">
-                  <tr><td colspan="7" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载客机节点...</span></td></tr>
+                  <tr><td colspan="8" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载客机节点...</span></td></tr>
                 </tbody>
               </table>
             </div>
@@ -227,6 +229,7 @@
                 <thead>
                   <tr>
                     <th>Google 账号</th>
+                    <th>创建人</th>
                     <th>剩余算力 (CU)</th>
                     <th>消耗速率</th>
                     <th>活跃实例</th>
@@ -235,7 +238,7 @@
                   </tr>
                 </thead>
                 <tbody id="colabAccountsTableBody">
-                  <tr><td colspan="6" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载 Colab 账号...</span></td></tr>
+                  <tr><td colspan="7" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载 Colab 账号...</span></td></tr>
                 </tbody>
               </table>
             </div>
@@ -403,13 +406,8 @@
           <h1 class="page-title">操作审计日志</h1>
         </div>
         <div class="header-actions">
-          <div class="ss-wrap" id="ssAuditUser" style="min-width:150px;"></div>
-          <select id="auditFilterSource" style="width:120px;" onchange="loadAuditLogs()">
-            <option value="">全部来源</option>
-            <option value="web">Web 控制台</option>
-            <option value="mcp">MCP 调用</option>
-            <option value="system">系统</option>
-          </select>
+          <div class="ss-wrap" id="ssAuditUser" style="width:165px;"></div>
+          <div class="ss-wrap" id="ssAuditSource" style="width:145px;"></div>
           <input type="text" id="auditFilterAction" placeholder="动作关键词" style="width:140px;" oninput="loadAuditLogs()" />
         </div>
       </div>
@@ -515,7 +513,7 @@
               </div>
               <div class="form-group">
                 <label>发件人邮箱地址</label>
-                <input type="text" id="smtpFrom" placeholder="如 system_noreply@wulianxx.com" />
+                <input type="text" id="smtpFrom" placeholder="留空默认与 SMTP 用户名相同" />
               </div>
               <div class="form-group">
                 <label>发件人显示名称</label>
@@ -790,7 +788,7 @@
               </div>
             </div>
             <div class="form-group">
-              <label style="height:18px;line-height:18px;">到期前安全缓冲 (分钟)</label>
+              <label style="height:22px;line-height:22px;display:flex;align-items:center;">到期前安全缓冲 (分钟)</label>
               <input type="number" id="srvReleaseBuffer" value="10" min="0" max="1440" />
             </div>
             <div class="form-group full">
@@ -828,6 +826,10 @@
             <div class="form-group full" id="srvOwnerRow" style="display:none;">
               <label>创建人</label>
               <div class="ss-wrap ss-full" id="srvOwnerSelect"></div>
+            </div>
+            <div class="form-group full" id="srvGroupsRow" style="display:none;">
+              <label>分配到资源组</label>
+              <div class="ss-wrap ss-full" id="srvGroupsSelect"></div>
             </div>
             <div class="form-group full">
               <label>备注</label>
@@ -1262,6 +1264,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261215d"></script>
+  <script src="static/app.js?v=20261215e"></script>
 </body>
 </html>

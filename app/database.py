@@ -746,13 +746,25 @@ def list_audit_logs(
     clauses: List[str] = []
     params: List[Any] = []
     if username:
-        clauses.append("username LIKE ?")
-        params.append(f"%{username}%")
+        unames = [x.strip() for x in username.split(",") if x.strip()]
+        if len(unames) == 1:
+            clauses.append("a.username LIKE ?")
+            params.append(f"%{unames[0]}%")
+        elif unames:
+            placeholders = ",".join("?" for _ in unames)
+            clauses.append(f"a.username IN ({placeholders})")
+            params.extend(unames)
     if source:
-        clauses.append("source = ?")
-        params.append(source)
+        srcs = [x.strip() for x in source.split(",") if x.strip()]
+        if len(srcs) == 1:
+            clauses.append("a.source = ?")
+            params.append(srcs[0])
+        elif srcs:
+            placeholders = ",".join("?" for _ in srcs)
+            clauses.append(f"a.source IN ({placeholders})")
+            params.extend(srcs)
     if action:
-        clauses.append("action LIKE ?")
+        clauses.append("a.action LIKE ?")
         params.append(f"%{action}%")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(int(limit), 1000)))
@@ -761,7 +773,7 @@ def list_audit_logs(
         rows = conn.execute(
             f"SELECT a.*, COALESCE(NULLIF(u.display_name, ''), a.username) AS display_name "
             f"FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id "
-            f"{where.replace('username', 'a.username').replace('source', 'a.source').replace('action', 'a.action')} "
+            f"{where} "
             f"ORDER BY a.ts DESC, a.id DESC LIMIT ? OFFSET ?",
             params,
         ).fetchall()
@@ -769,6 +781,26 @@ def list_audit_logs(
 
 
 # ---------------- Settings ----------------
+
+def get_setting(key: str, default: Any = None) -> Any:
+    with db_session() as conn:
+        row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return default
+        return _loads(row["value_json"], default)
+
+
+def set_setting(key: str, value: Any) -> None:
+    now = time.time()
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (key, json.dumps(value, ensure_ascii=False), now),
+        )
+
 
 def get_default_occupancy_config() -> Dict[str, Any]:
     with db_session() as conn:
@@ -1658,6 +1690,16 @@ def set_user_groups(user_id: int, group_ids: List[int]) -> None:
             conn.execute(
                 "INSERT OR IGNORE INTO resource_group_members (group_id, user_id) VALUES (?, ?)",
                 (int(gid), int(user_id)),
+            )
+
+
+def set_server_groups(server_id: int, group_ids: List[int]) -> None:
+    with db_session() as conn:
+        conn.execute("DELETE FROM resource_group_servers WHERE server_id = ?", (int(server_id),))
+        for gid in set(group_ids or []):
+            conn.execute(
+                "INSERT OR IGNORE INTO resource_group_servers (group_id, server_id) VALUES (?, ?)",
+                (int(gid), int(server_id)),
             )
 
 
