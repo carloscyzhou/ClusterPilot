@@ -1694,20 +1694,26 @@ def set_user_groups(user_id: int, group_ids: List[int]) -> None:
 
 def set_server_groups(server_id: int, group_ids: List[int]) -> None:
     with db_session() as conn:
-        conn.execute("DELETE FROM resource_group_servers WHERE server_id = ?", (int(server_id),))
+        conn.execute(
+            "DELETE FROM resource_group_resources WHERE resource_type = 'server' AND resource_id = ?",
+            (int(server_id),),
+        )
         for gid in set(group_ids or []):
             conn.execute(
-                "INSERT OR IGNORE INTO resource_group_servers (group_id, server_id) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO resource_group_resources (group_id, resource_type, resource_id) VALUES (?, 'server', ?)",
                 (int(gid), int(server_id)),
             )
 
 
 def set_colab_account_groups(account_id: int, group_ids: List[int]) -> None:
     with db_session() as conn:
-        conn.execute("DELETE FROM resource_group_colab_accounts WHERE colab_account_id = ?", (int(account_id),))
+        conn.execute(
+            "DELETE FROM resource_group_resources WHERE resource_type = 'colab' AND resource_id = ?",
+            (int(account_id),),
+        )
         for gid in set(group_ids or []):
             conn.execute(
-                "INSERT OR IGNORE INTO resource_group_colab_accounts (group_id, colab_account_id) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO resource_group_resources (group_id, resource_type, resource_id) VALUES (?, 'colab', ?)",
                 (int(gid), int(account_id)),
             )
 

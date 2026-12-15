@@ -2033,15 +2033,28 @@ async def test_smtp_settings_api(
     admin: Dict[str, Any] = Depends(require_admin),
 ) -> Dict[str, Any]:
     try:
-        from app.mailer import send_email
+        from app.mailer import send_email, _build_email_html
         to_email = str((payload or {}).get("to_email") or admin.get("email") or "").strip()
         if not to_email:
             raise HTTPException(status_code=400, detail="请先在当前管理员账号中填写邮箱，或指定测试收件邮箱")
+        html_body = _build_email_html(
+            badge_text="配置正常",
+            badge_color="#059669",
+            title="SMTP 邮件通知测试成功",
+            subtitle="您的 ClusterPilot SMTP 邮件服务已配置完成，客机到期倒计时提醒将按各节点设置的阈值自动发送。",
+            rows=[
+                ("收件邮箱", to_email),
+                ("触发管理员", admin.get("display_name") or admin.get("username") or "admin"),
+                ("发送时间", time.strftime("%Y-%m-%d %H:%M:%S")),
+            ],
+            footer_note="如需修改发件服务器或发件人名称，请在「用户管理 -> SMTP 邮件通知配置」中调整。",
+        )
         ok, msg = await asyncio.to_thread(
             send_email,
             [to_email],
             "[ClusterPilot] SMTP 邮件通知测试",
             "您好，这是一封来自 ClusterPilot 的测试邮件，说明您的 SMTP 邮件到期提醒配置已生效。",
+            html_body,
         )
         if not ok:
             raise HTTPException(status_code=400, detail=msg)
