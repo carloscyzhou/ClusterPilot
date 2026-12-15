@@ -31,6 +31,7 @@ class ServerCreate(BaseModel):
     max_concurrent_tasks: int = Field(default=2, ge=1, le=64)
     release_at: Optional[float] = Field(default=None, description="服务器到期释放时间戳 (Unix seconds)，留空表示无期限")
     release_buffer_minutes: int = Field(default=10, ge=0, le=1440, description="到期前预留安全缓冲时间(分钟)")
+    expiry_reminder_hours: Optional[List[float]] = None
     tags: List[str] = Field(default_factory=list)
     notes: str = ""
     proxy_id: Optional[int] = None
@@ -55,6 +56,7 @@ class ServerUpdate(BaseModel):
     release_at: Optional[float] = None
     clear_release_at: bool = False
     release_buffer_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
+    expiry_reminder_hours: Optional[List[float]] = None
     tags: Optional[List[str]] = None
     notes: Optional[str] = None
     owner_user_id: Optional[int] = None

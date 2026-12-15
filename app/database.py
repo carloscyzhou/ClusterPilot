@@ -287,6 +287,8 @@ def init_db() -> None:
         _ensure_column(conn, "servers", "owner_user_id", "INTEGER")
         _ensure_column(conn, "servers", "owner_username", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "servers", "expiry_notified_release_at", "REAL")
+        _ensure_column(conn, "servers", "expiry_reminder_hours_json", "TEXT NOT NULL DEFAULT '[24]'")
+        _ensure_column(conn, "servers", "expiry_notified_hours_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "colab_accounts", "owner_user_id", "INTEGER")
         _ensure_column(conn, "colab_accounts", "owner_username", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "tasks", "colab_auto_stop_minutes", "INTEGER NOT NULL DEFAULT 15")
@@ -380,6 +382,8 @@ def _server_row_to_dict(
         "is_expired": is_expired,
         "is_expiring_soon": is_expiring_soon,
         "expiry_notified_release_at": row["expiry_notified_release_at"] if "expiry_notified_release_at" in keys else None,
+        "expiry_reminder_hours": _loads(row["expiry_reminder_hours_json"], [24]) if "expiry_reminder_hours_json" in keys else [24],
+        "expiry_notified_hours": _loads(row["expiry_notified_hours_json"], []) if "expiry_notified_hours_json" in keys else [],
         "owner_user_id": row["owner_user_id"] if "owner_user_id" in keys else None,
         "owner_username": row["owner_username"] if "owner_username" in keys else "",
         "tags": _loads(row["tags_json"], []),
@@ -1062,9 +1066,9 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
                 provider, colab_account_id, colab_endpoint, colab_accelerator,
                 colab_high_mem, colab_runtime_url, colab_runtime_token_enc,
                 colab_token_expires_at, colab_auto_stop_minutes,
-                owner_user_id, owner_username,
+                owner_user_id, owner_username, expiry_reminder_hours_json,
                 idle_since, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
@@ -1097,6 +1101,9 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
                 int(data.get("colab_auto_stop_minutes", 2)),
                 data.get("owner_user_id"),
                 str(data.get("owner_username") or ""),
+                json.dumps(
+                    sorted({round(float(h), 2) for h in (data["expiry_reminder_hours"] if data.get("expiry_reminder_hours") is not None else [24]) if float(h) > 0}, reverse=True)
+                ),
                 now,
                 now,
                 now,
@@ -1189,9 +1196,19 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
 
     if updates.get("clear_release_at"):
         fields.append("release_at = NULL")
+        fields.append("expiry_notified_hours_json = '[]'")
     elif "release_at" in updates:
         fields.append("release_at = ?")
         values.append(updates["release_at"])
+        fields.append("expiry_notified_hours_json = '[]'")
+
+    if "expiry_reminder_hours" in updates and updates["expiry_reminder_hours"] is not None:
+        cleaned = sorted({round(float(h), 2) for h in updates["expiry_reminder_hours"] if float(h) > 0}, reverse=True)
+        fields.append("expiry_reminder_hours_json = ?")
+        values.append(json.dumps(cleaned))
+    if "expiry_notified_hours" in updates and updates["expiry_notified_hours"] is not None:
+        fields.append("expiry_notified_hours_json = ?")
+        values.append(json.dumps(updates["expiry_notified_hours"]))
 
     if "auth_type" in updates and updates["auth_type"] in ("password", "key"):
         fields.append("auth_type = ?")

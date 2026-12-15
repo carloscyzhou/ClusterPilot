@@ -65,7 +65,7 @@ def _fmt_remaining(sec: int) -> str:
 
 
 def check_and_notify_expiring_servers() -> int:
-    """Send a one-time expiry reminder email for any server with <24h remaining."""
+    """Send countdown expiry reminder emails based on each server's configured reminder thresholds (in hours)."""
     cfg = db.get_smtp_config(include_password=False)
     if not cfg.get("enabled") or not cfg.get("host"):
         return 0
@@ -76,13 +76,24 @@ def check_and_notify_expiring_servers() -> int:
 
     sent_count = 0
     for srv in db.list_servers():
-        if not srv.get("is_expiring_soon"):
-            continue
         release_at = srv.get("release_at")
-        notified_at = srv.get("expiry_notified_release_at")
-        if release_at is None:
+        rem_sec = srv.get("remaining_seconds")
+        if release_at is None or rem_sec is None or rem_sec <= 0:
             continue
-        if notified_at is not None and abs(float(notified_at) - float(release_at)) < 60:
+        thresholds = srv.get("expiry_reminder_hours")
+        if thresholds is None:
+            thresholds = [24]
+        thresholds = sorted({round(float(h), 2) for h in thresholds if float(h) > 0}, reverse=True)
+        if not thresholds:
+            continue
+
+        notified_at = srv.get("expiry_notified_release_at")
+        notified_hours = list(srv.get("expiry_notified_hours") or [])
+        if notified_at is not None and abs(float(notified_at) - float(release_at)) >= 60:
+            notified_hours = []
+
+        due_thresholds = [h for h in thresholds if rem_sec <= h * 3600 and h not in notified_hours]
+        if not due_thresholds:
             continue
 
         recipients = list(admin_emails)
@@ -95,12 +106,15 @@ def check_and_notify_expiring_servers() -> int:
         if not recipients:
             continue
 
-        rem_str = _fmt_remaining(int(srv.get("remaining_seconds") or 0))
+        rem_str = _fmt_remaining(int(rem_sec))
         rel_dt = datetime.fromtimestamp(float(release_at)).strftime("%Y-%m-%d %H:%M:%S")
-        subject = f"[ClusterPilot] 客机即将到期提醒：{srv['name']}（剩余 {rem_str}）"
+        # Pick the tightest triggered threshold for the subject, mark all due thresholds as notified
+        trigger_h = min(due_thresholds)
+        h_label = f"{int(trigger_h)}" if float(trigger_h).is_integer() else f"{trigger_h}"
+        subject = f"[ClusterPilot] 客机到期倒计时提醒（不足 {h_label} 小时）：{srv['name']}（剩余 {rem_str}）"
         body = (
             f"您好，\n\n"
-            f"ClusterPilot 检测到以下算力节点将在 24 小时内到期释放：\n\n"
+            f"ClusterPilot 检测到以下算力节点距离到期释放已不足 {h_label} 小时：\n\n"
             f"  节点名称：{srv['name']}\n"
             f"  连接地址：{srv['username']}@{srv['host']}:{srv['port']}\n"
             f"  剩余时间：{rem_str}\n"
@@ -110,6 +124,13 @@ def check_and_notify_expiring_servers() -> int:
         )
         ok, _ = send_email(recipients, subject, body)
         if ok:
-            db.update_server(int(srv["id"]), {"expiry_notified_release_at": float(release_at)})
+            new_notified = sorted(set(notified_hours + due_thresholds), reverse=True)
+            db.update_server(
+                int(srv["id"]),
+                {
+                    "expiry_notified_release_at": float(release_at),
+                    "expiry_notified_hours": new_notified,
+                },
+            )
             sent_count += 1
     return sent_count

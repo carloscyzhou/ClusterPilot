@@ -2393,32 +2393,50 @@ async function openUserModal(userId = null) {
   openModal("userModal");
 }
 
+function renderUsersTable() {
+  const tbody = document.getElementById("usersTableBody");
+  if (!tbody) return;
+  const q = ((document.getElementById("userSearchInput") && document.getElementById("userSearchInput").value) || "").trim().toLowerCase();
+  const list = (state.users || []).filter((u) => {
+    if (!q) return true;
+    return (
+      String(u.username || "").toLowerCase().includes(q) ||
+      String(u.display_name || "").toLowerCase().includes(q) ||
+      String(u.email || "").toLowerCase().includes(q)
+    );
+  });
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无匹配的用户</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = list
+    .map((u) => {
+      const isSelf = !!(state.user && state.user.id === u.id);
+      return `
+    <tr>
+      <td><strong>#${u.id} ${esc(u.username)}</strong>${isSelf ? ` <span class="badge badge-cyan" style="min-width:44px;margin-left:4px;">当前</span>` : ""}</td>
+      <td>${esc(u.display_name)}</td>
+      <td class="mono" style="font-size:12px;color:var(--text-muted);">${esc(u.email || "-")}</td>
+      <td style="font-size:12.5px;color:${u.role === "admin" ? "#c4b5fd" : "var(--text-muted)"};">${u.role === "admin" ? "管理员" : "普通成员"}</td>
+      <td>${u.is_active ? `<span class="badge badge-online">正常</span>` : `<span class="badge badge-offline">已禁用</span>`}</td>
+      <td class="mono">${esc(fmtTime(u.last_login_at))}</td>
+      <td>
+        <div class="action-row">
+          <button class="btn btn-xs btn-uniform" onclick="openUserModal(${u.id})">编辑</button>
+          ${isSelf ? "" : `<button class="btn btn-xs btn-uniform" onclick="toggleUserActive(${u.id}, ${!u.is_active})">${u.is_active ? "禁用" : "启用"}</button>`}
+          ${isSelf ? "" : `<button class="btn btn-xs btn-uniform" onclick="toggleUserRole(${u.id}, '${u.role === "admin" ? "member" : "admin"}')">${u.role === "admin" ? "设为成员" : "设为管理员"}</button>`}
+          ${isSelf ? "" : `<button class="btn btn-xs btn-uniform btn-danger" onclick="deleteUser(${u.id}, '${esc(u.username)}')">删除</button>`}
+        </div>
+      </td>
+    </tr>`;
+    })
+    .join("");
+}
+
 async function loadUsers() {
   try {
     state.users = await api("/api/users");
-    const tbody = document.getElementById("usersTableBody");
-    tbody.innerHTML = state.users
-      .map((u) => {
-        const isSelf = !!(state.user && state.user.id === u.id);
-        return `
-      <tr>
-        <td><strong>#${u.id} ${esc(u.username)}</strong>${isSelf ? ` <span class="badge badge-cyan" style="min-width:44px;margin-left:4px;">当前</span>` : ""}</td>
-        <td>${esc(u.display_name)}</td>
-        <td class="mono" style="font-size:12px;color:var(--text-muted);">${esc(u.email || "-")}</td>
-        <td style="font-size:12.5px;color:${u.role === "admin" ? "#c4b5fd" : "var(--text-muted)"};">${u.role === "admin" ? "管理员" : "普通成员"}</td>
-        <td>${u.is_active ? `<span class="badge badge-online">正常</span>` : `<span class="badge badge-offline">已禁用</span>`}</td>
-        <td class="mono">${esc(fmtTime(u.last_login_at))}</td>
-        <td>
-          <div class="action-row">
-            <button class="btn btn-xs btn-uniform" onclick="openUserModal(${u.id})">编辑</button>
-            ${isSelf ? "" : `<button class="btn btn-xs btn-uniform" onclick="toggleUserActive(${u.id}, ${!u.is_active})">${u.is_active ? "禁用" : "启用"}</button>`}
-            ${isSelf ? "" : `<button class="btn btn-xs btn-uniform" onclick="toggleUserRole(${u.id}, '${u.role === "admin" ? "member" : "admin"}')">${u.role === "admin" ? "设为成员" : "设为管理员"}</button>`}
-            ${isSelf ? "" : `<button class="btn btn-xs btn-uniform btn-danger" onclick="deleteUser(${u.id}, '${esc(u.username)}')">删除</button>`}
-          </div>
-        </td>
-      </tr>`;
-      })
-      .join("");
+    renderUsersTable();
     loadResourceGroups();
     loadSmtpSettings();
   } catch (err) {
@@ -4111,6 +4129,53 @@ function updateColabBindBtnState() {
   }
 }
 
+let _srvReminderHours = [24];
+
+function renderSrvReminderChips() {
+  const box = document.getElementById("srvReminderChips");
+  if (!box) return;
+  if (!_srvReminderHours.length) {
+    box.innerHTML = `<span style="color:var(--text-muted);font-size:12px;">暂无提醒时间点</span>`;
+    return;
+  }
+  box.innerHTML = _srvReminderHours
+    .map((h) => `<span class="ss-chip">到期前 ${h} 小时 <span class="ss-chip-x" onclick="removeSrvReminderHour(${h})">&times;</span></span>`)
+    .join("");
+}
+
+function toggleSrvReminderEnabled() {
+  const en = document.getElementById("srvReminderEnabled");
+  const body = document.getElementById("srvReminderBody");
+  if (!en || !body) return;
+  body.style.opacity = en.checked ? "1" : "0.45";
+  body.style.pointerEvents = en.checked ? "auto" : "none";
+  if (en.checked && !_srvReminderHours.length) {
+    _srvReminderHours = [24];
+    renderSrvReminderChips();
+  }
+}
+
+function addSrvReminderHour() {
+  const inp = document.getElementById("srvReminderAddInput");
+  if (!inp) return;
+  const val = Number(inp.value);
+  if (!val || val <= 0 || val > 720) {
+    toast("请输入 0.5 ~ 720 之间的小时数", "error");
+    return;
+  }
+  const rounded = Math.round(val * 100) / 100;
+  if (!_srvReminderHours.includes(rounded)) {
+    _srvReminderHours = [..._srvReminderHours, rounded].sort((a, b) => b - a);
+    renderSrvReminderChips();
+  }
+  inp.value = "";
+}
+
+function removeSrvReminderHour(h) {
+  _srvReminderHours = _srvReminderHours.filter((x) => x !== h);
+  renderSrvReminderChips();
+}
+
 async function openServerModal(serverId = null) {
   document.getElementById("serverForm").reset();
   document.getElementById("srvId").value = serverId || "";
@@ -4134,6 +4199,12 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvReleaseAt").value = toLocalDatetimeInput(s.release_at);
     setServerReleaseMode("rel");
     document.getElementById("srvReleaseBuffer").value = s.release_buffer_minutes ?? 10;
+    const rh = Array.isArray(s.expiry_reminder_hours) ? s.expiry_reminder_hours : [24];
+    _srvReminderHours = [...rh].sort((a, b) => b - a);
+    const remEn = document.getElementById("srvReminderEnabled");
+    if (remEn) remEn.checked = _srvReminderHours.length > 0;
+    renderSrvReminderChips();
+    toggleSrvReminderEnabled();
     document.getElementById("srvWorkDir").value = s.work_dir;
     populateProxySelect(s.proxy_id || "");
     const occEn = document.getElementById("srvOccEnabled");
@@ -4163,6 +4234,11 @@ async function openServerModal(serverId = null) {
     document.getElementById("serverModalTitle").textContent = "添加算力";
     document.getElementById("srvPwHint").textContent = "*";
     document.getElementById("srvReleaseBuffer").value = 10;
+    _srvReminderHours = [24];
+    const remEn = document.getElementById("srvReminderEnabled");
+    if (remEn) remEn.checked = true;
+    renderSrvReminderChips();
+    toggleSrvReminderEnabled();
     setServerReleaseMode("rel");
     document.getElementById("colabOAuthCode").value = "";
     updateColabBindBtnState();
@@ -4190,6 +4266,7 @@ async function submitServerForm(e) {
       auth_type: authType,
       work_dir: document.getElementById("srvWorkDir").value.trim() || "~/clusterpilot_tasks",
       release_buffer_minutes: Number(document.getElementById("srvReleaseBuffer").value || 10),
+      expiry_reminder_hours: (document.getElementById("srvReminderEnabled") && document.getElementById("srvReminderEnabled").checked) ? [..._srvReminderHours] : [],
       tags: document.getElementById("srvTags").value.split(",").map((x) => x.trim()).filter(Boolean),
       notes: document.getElementById("srvNotes").value.trim(),
       occupancy_enabled: document.getElementById("srvOccEnabled") ? document.getElementById("srvOccEnabled").checked : true,
