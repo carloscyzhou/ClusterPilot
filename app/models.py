@@ -148,6 +148,7 @@ class UserCreateRequest(BaseModel):
     display_name: str = Field(default="", max_length=120)
     email: str = Field(default="", max_length=255)
     role: str = Field(default="member", pattern="^(admin|member)$")
+    group_ids: Optional[List[int]] = None
 
 
 class UserUpdateRequest(BaseModel):
@@ -156,6 +157,7 @@ class UserUpdateRequest(BaseModel):
     role: Optional[str] = Field(default=None, pattern="^(admin|member)$")
     is_active: Optional[bool] = None
     password: Optional[str] = Field(default=None, min_length=4, max_length=256)
+    group_ids: Optional[List[int]] = None
 
 
 class ChangePasswordRequest(BaseModel):

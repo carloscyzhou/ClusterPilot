@@ -1629,6 +1629,16 @@ def get_user_group_ids(user_id: int) -> List[int]:
         return [int(r["group_id"]) for r in rows]
 
 
+def set_user_groups(user_id: int, group_ids: List[int]) -> None:
+    with db_session() as conn:
+        conn.execute("DELETE FROM resource_group_members WHERE user_id = ?", (int(user_id),))
+        for gid in set(group_ids):
+            conn.execute(
+                "INSERT OR IGNORE INTO resource_group_members (group_id, user_id) VALUES (?, ?)",
+                (int(gid), int(user_id)),
+            )
+
+
 def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
     """Return None for admin (all visible), or a set of server IDs owned by user or in user's resource groups."""
     if not user or user.get("role") == "admin":

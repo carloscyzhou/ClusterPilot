@@ -192,22 +192,79 @@ def build_server_detail_snapshot(server_id: int) -> Optional[Dict[str, Any]]:
     }
 
 
+def filter_snapshot_for_user(snapshot: Dict[str, Any], user: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Filter servers, tasks, resource_groups, and summary KPIs to what `user` is allowed to see."""
+    if not user or user.get("role") == "admin":
+        return snapshot
+    uid = int(user["id"])
+    uname = user.get("username") or ""
+    vis_sids = db.get_visible_server_ids_for_user(user) or set()
+    vis_cids = db.get_visible_colab_account_ids_for_user(user) or set()
+
+    f_servers = [s for s in (snapshot.get("servers") or []) if int(s["id"]) in vis_sids]
+    f_tasks = [
+        t for t in (snapshot.get("tasks") or [])
+        if (t.get("created_by_user_id") is not None and int(t["created_by_user_id"]) == uid)
+        or (uname and t.get("created_by_username") == uname)
+    ]
+    f_groups = [g for g in (snapshot.get("resource_groups") or []) if uid in (g.get("member_ids") or [])]
+
+    online = [s for s in f_servers if s.get("status") == "online"]
+    expired = [s for s in f_servers if s.get("is_expired")]
+    expiring_soon = [s for s in f_servers if s.get("is_expiring_soon")]
+    total_gpus = sum(len((s.get("last_metrics") or {}).get("gpus") or []) for s in online)
+    allocated_gpus = sum(len(s.get("allocated_gpus") or []) for s in online)
+    status_counts: Dict[str, int] = {}
+    for t in f_tasks:
+        st = t["status"]
+        status_counts[st] = status_counts.get(st, 0) + 1
+
+    colab_accs = [a for a in db.list_colab_accounts() if int(a["id"]) in vis_cids]
+    base_sum = dict(snapshot.get("summary") or {})
+    base_sum.update({
+        "servers_total": len(f_servers),
+        "servers_online": len(online),
+        "servers_offline": len(f_servers) - len(online),
+        "servers_expired": len(expired),
+        "servers_expiring_soon": len(expiring_soon),
+        "gpus_total": total_gpus,
+        "gpus_allocated": allocated_gpus,
+        "gpus_free": max(0, total_gpus - allocated_gpus),
+        "tasks_total": len(f_tasks),
+        "tasks_by_status": status_counts,
+        "colab_accounts_total": len(colab_accs),
+        "colab_total_balance_cu": round(sum(float(a.get("current_balance") or 0.0) for a in colab_accs), 2),
+        "colab_total_rate_hourly": round(sum(float(a.get("consumption_rate_hourly") or 0.0) for a in colab_accs), 2),
+        "colab_active_assignments": sum(int(a.get("assignments_count") or 0) for a in colab_accs),
+    })
+    return {
+        "type": snapshot.get("type", "state"),
+        "ts": snapshot.get("ts", time.time()),
+        "summary": base_sum,
+        "servers": f_servers,
+        "tasks": f_tasks,
+        "resource_groups": f_groups,
+    }
+
+
 class LiveConnectionManager:
     def __init__(self) -> None:
         self._connections: Dict[WebSocket, Dict[str, Any]] = {}
-        self._sse_queues: Set[asyncio.Queue] = set()
+        self._sse_queues: Dict[asyncio.Queue, Optional[Dict[str, Any]]] = {}
 
-    def subscribe_sse(self) -> asyncio.Queue:
+    def subscribe_sse(self, user: Optional[Dict[str, Any]] = None) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=8)
-        self._sse_queues.add(q)
+        self._sse_queues[q] = user
         return q
 
     def unsubscribe_sse(self, q: asyncio.Queue) -> None:
-        self._sse_queues.discard(q)
+        self._sse_queues.pop(q, None)
 
-    def _push_sse(self, data_str: str) -> None:
-        for q in list(self._sse_queues):
+    def _push_sse_payload(self, payload: Dict[str, Any]) -> None:
+        for q, user in list(self._sse_queues.items()):
             try:
+                scoped = filter_snapshot_for_user(payload, user)
+                data_str = json.dumps(scoped, ensure_ascii=False)
                 if q.full():
                     try:
                         q.get_nowait()
@@ -215,7 +272,7 @@ class LiveConnectionManager:
                         pass
                 q.put_nowait(data_str)
             except Exception:
-                self._sse_queues.discard(q)
+                self._sse_queues.pop(q, None)
 
     async def connect(self, ws: WebSocket, user: Dict[str, Any]) -> None:
         await ws.accept()
@@ -231,7 +288,9 @@ class LiveConnectionManager:
 
     async def send_snapshot(self, ws: WebSocket) -> None:
         payload = await asyncio.to_thread(build_cluster_snapshot)
-        await ws.send_json(payload)
+        meta = self._connections.get(ws) or {}
+        scoped = await asyncio.to_thread(filter_snapshot_for_user, payload, meta.get("user"))
+        await ws.send_json(scoped)
 
     async def send_server_detail(self, ws: WebSocket, server_id: int) -> None:
         detail = await asyncio.to_thread(build_server_detail_snapshot, server_id)
@@ -253,13 +312,14 @@ class LiveConnectionManager:
             return
         payload = await asyncio.to_thread(build_cluster_snapshot)
         if self._sse_queues:
-            self._push_sse(json.dumps(payload, ensure_ascii=False))
+            await asyncio.to_thread(self._push_sse_payload, payload)
         dead: List[WebSocket] = []
         subscribed_ids: Set[int] = set()
 
         for ws, meta in list(self._connections.items()):
             try:
-                await ws.send_json(payload)
+                scoped = await asyncio.to_thread(filter_snapshot_for_user, payload, meta.get("user"))
+                await ws.send_json(scoped)
                 if meta.get("subscribed_server_id") is not None:
                     subscribed_ids.add(int(meta["subscribed_server_id"]))
             except Exception:

@@ -64,7 +64,7 @@ from app.scheduler import (
 )
 from app.ssh_manager import generate_ed25519_keypair, load_private_key, ssh_manager
 from app.ssh_session_mgr import http_ssh_mgr, kill_persistent_shell, open_persistent_shell
-from app.ws_manager import build_cluster_snapshot, build_server_detail_snapshot, ws_manager
+from app.ws_manager import build_cluster_snapshot, build_server_detail_snapshot, filter_snapshot_for_user, ws_manager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -365,7 +365,10 @@ def change_password(
 
 @api_router.get("/api/users")
 def list_users(_admin: Dict[str, Any] = Depends(require_admin)) -> List[Dict[str, Any]]:
-    return db.list_users()
+    users = db.list_users()
+    for u in users:
+        u["group_ids"] = db.get_user_group_ids(int(u["id"]))
+    return users
 
 
 @api_router.post("/api/users")
@@ -382,6 +385,9 @@ def create_user(
             role=payload.role,
             email=payload.email.strip(),
         )
+        if payload.group_ids is not None:
+            db.set_user_groups(int(created["id"]), payload.group_ids)
+            created["group_ids"] = db.get_user_group_ids(int(created["id"]))
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail=f"用户名 '{payload.username}' 已存在")
     audit_web(
@@ -413,7 +419,12 @@ def update_user(
             raise HTTPException(status_code=400, detail="不能禁用当前登录的管理员账号")
         if "role" in updates and updates["role"] != "admin":
             raise HTTPException(status_code=400, detail="不能将当前登录的管理员降级为普通成员")
+    group_ids = updates.pop("group_ids", None)
     updated = db.update_user(user_id, updates)
+    if group_ids is not None:
+        db.set_user_groups(user_id, group_ids)
+        if updated:
+            updated["group_ids"] = db.get_user_group_ids(user_id)
     audit_web(
         admin,
         "user.update",
@@ -523,8 +534,10 @@ def get_audit_logs(
 # ---------------- Cluster Summary & Global Occupancy ----------------
 
 @api_router.get("/api/summary")
-def cluster_summary(_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return _cluster_summary_data()
+def cluster_summary(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if user.get("role") == "admin":
+        return _cluster_summary_data()
+    return filter_snapshot_for_user(build_live_snapshot(), user)["summary"]
 
 
 @api_router.get("/api/settings/occupancy")
@@ -672,8 +685,11 @@ async def test_proxy_endpoint(
 # ---------------- Servers ----------------
 
 @api_router.get("/api/servers")
-def list_servers(_user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+def list_servers(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
     servers = db.list_servers()
+    vis = db.get_visible_server_ids_for_user(user)
+    if vis is not None:
+        servers = [s for s in servers if int(s["id"]) in vis]
     for s in servers:
         s["active_tasks"] = db.count_active_tasks_on_server(int(s["id"]))
         s["allocated_gpus"] = db.get_allocated_gpus_on_server(int(s["id"]))
@@ -1058,9 +1074,12 @@ def _validate_manual_deadline(server_id: Optional[int], estimated_duration_minut
 def list_tasks(
     status: Optional[str] = Query(default=None),
     server_id: Optional[int] = Query(default=None),
-    _user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
     tasks = db.list_tasks(status=status, server_id=server_id)
+    if user.get("role") != "admin":
+        uid = int(user["id"])
+        tasks = [t for t in tasks if int(t.get("created_by_user_id") or 0) == uid]
     servers_by_id = {int(s["id"]): s for s in db.list_servers()}
     now = time.time()
     for t in tasks:
@@ -1352,14 +1371,15 @@ async def sse_events_stream(
     if not user:
         raise HTTPException(status_code=401, detail="登录已失效")
 
-    q = ws_manager.subscribe_sse()
+    q = ws_manager.subscribe_sse(user=user)
 
     async def event_gen():
         try:
             # 2KB comment padding forces IIS ARR / reverse proxies to flush headers & stream immediately
             yield ":" + (" " * 2048) + "\n\n"
             snapshot = await asyncio.to_thread(build_cluster_snapshot)
-            yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
+            scoped = await asyncio.to_thread(filter_snapshot_for_user, snapshot, user)
+            yield f"data: {json.dumps(scoped, ensure_ascii=False)}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
@@ -1505,7 +1525,11 @@ async def get_colab_oauth_url(user: Dict[str, Any] = Depends(get_current_user)) 
 
 @api_router.get("/api/colab/accounts")
 async def list_colab_accounts_api(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return {"accounts": db.list_colab_accounts()}
+    accounts = db.list_colab_accounts()
+    vis = db.get_visible_colab_account_ids_for_user(user)
+    if vis is not None:
+        accounts = [a for a in accounts if int(a["id"]) in vis]
+    return {"accounts": accounts}
 
 
 @api_router.post("/api/colab/accounts")

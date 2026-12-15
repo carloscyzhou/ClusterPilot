@@ -1480,6 +1480,7 @@ async function submitChangePassword(e) {
 const VIEW_TITLES = {
   dashboard: "集群总览",
   servers: "算力管理",
+  groups: "资源组",
   tasks: "训练任务",
   occupancy: "空闲占用",
   mcp: "MCP 与密钥",
@@ -1519,6 +1520,8 @@ function switchView(view) {
 
   if (view === "servers") {
     loadColabAccounts();
+  } else if (view === "groups") {
+    loadResourceGroups();
   } else if (view === "mcp") {
     loadMcpInfo();
     loadMcpKeys();
@@ -1541,16 +1544,32 @@ function setTaskServerFilter(serverId) {
 }
 
 function syncTaskServerFilterOptions() {
-  const userSel = document.getElementById("taskUserFilter");
-  if (userSel) {
+  const userWrap = document.getElementById("ssTaskUser");
+  if (userWrap) {
     const isAdmin = !!(state.user && state.user.role === "admin");
-    userSel.style.display = isAdmin ? "inline-block" : "none";
+    userWrap.style.display = isAdmin ? "inline-block" : "none";
     if (isAdmin) {
-      const curU = state.taskUserFilter || "";
       const names = Array.from(new Set((state.tasks || []).map((t) => t.created_by_username).filter(Boolean))).sort();
-      userSel.innerHTML = `<option value="">全部用户</option>` + names.map((n) => `<option value="${esc(n)}" ${curU === n ? "selected" : ""}>${esc(n)}</option>`).join("");
+      renderSearchSelect("ssTaskUser", {
+        multiple: false,
+        placeholder: "全部用户",
+        options: [{ value: "", label: "全部用户" }, ...names.map((n) => ({ value: n, label: n }))],
+        value: state.taskUserFilter || "",
+        onChange: (v) => setTaskUserFilter(v),
+      });
     }
   }
+  const srvWrap = document.getElementById("ssTaskServer");
+  if (srvWrap) {
+    renderSearchSelect("ssTaskServer", {
+      multiple: false,
+      placeholder: "全部算力",
+      options: [{ value: "", label: "全部算力" }, ...(state.servers || []).map((s) => ({ value: String(s.id), label: s.name }))],
+      value: state.taskServerFilter || "",
+      onChange: (v) => setTaskServerFilter(v),
+    });
+  }
+  return;
   const sel = document.getElementById("taskServerFilter");
   if (!sel) return;
   const cur = state.taskServerFilter || "";
@@ -2157,13 +2176,133 @@ document.getElementById("auditScrollBox").addEventListener("scroll", (e) => {
 });
 
 /* ---------------- Users (Admin) ---------------- */
-function openUserModal(userId = null) {
+/* ---------------- Reusable Searchable Single/Multi Select ---------------- */
+const _ssRegistry = {};
+
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".ss-wrap")) {
+    document.querySelectorAll(".ss-wrap.open").forEach((el) => el.classList.remove("open"));
+  }
+});
+
+function renderSearchSelect(containerId, cfg) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap) return;
+  const multiple = !!cfg.multiple;
+  const options = cfg.options || [];
+  const placeholder = cfg.placeholder || "请选择...";
+  const prev = _ssRegistry[containerId];
+  const query = prev && wrap.classList.contains("open") ? prev.query || "" : "";
+  const selected = multiple
+    ? new Set((cfg.values || []).map(String))
+    : String(cfg.value ?? "");
+
+  _ssRegistry[containerId] = { ...cfg, multiple, options, placeholder, selected, query };
+
+  const caretSvg = `<svg class="ss-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+  let triggerInner = "";
+  if (multiple) {
+    const selOpts = options.filter((o) => selected.has(String(o.value)));
+    triggerInner = selOpts.length
+      ? selOpts
+          .map((o) => `<span class="ss-chip">${esc(o.label)}<span class="ss-chip-x" onclick="event.stopPropagation();ssToggleOpt('${containerId}','${esc(String(o.value))}')">&times;</span></span>`)
+          .join("")
+      : `<span style="color:var(--text-muted);">${esc(placeholder)}</span>`;
+  } else {
+    const found = options.find((o) => String(o.value) === selected);
+    triggerInner = `<span>${esc(found ? found.label : placeholder)}</span>`;
+  }
+
+  const q = query.trim().toLowerCase();
+  const filtered = q ? options.filter((o) => String(o.label).toLowerCase().includes(q) || String(o.sub || "").toLowerCase().includes(q)) : options;
+  const listHtml = filtered.length
+    ? filtered
+        .map((o) => {
+          const valStr = String(o.value);
+          const isSel = multiple ? selected.has(valStr) : selected === valStr;
+          return `<div class="ss-opt ${isSel ? "selected" : ""}" onclick="event.stopPropagation();ssToggleOpt('${containerId}','${esc(valStr)}')">
+            <span>${esc(o.label)}${o.sub ? ` <span style="color:var(--text-muted);font-size:11px;">${esc(o.sub)}</span>` : ""}</span>
+            ${isSel ? `<span>✓</span>` : ""}
+          </div>`;
+        })
+        .join("")
+    : `<div class="ss-empty">无匹配项</div>`;
+
+  const wasOpen = wrap.classList.contains("open");
+  wrap.innerHTML = `
+    <button type="button" class="ss-trigger" onclick="event.stopPropagation();ssToggleOpen('${containerId}')">
+      ${triggerInner}${caretSvg}
+    </button>
+    <div class="ss-dropdown" onclick="event.stopPropagation()">
+      <input type="text" class="ss-search" placeholder="搜索..." value="${esc(query)}" oninput="ssFilter('${containerId}', this.value)" />
+      <div class="ss-list">${listHtml}</div>
+    </div>`;
+  if (wasOpen) {
+    wrap.classList.add("open");
+    const inp = wrap.querySelector(".ss-search");
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+  }
+}
+
+function ssToggleOpen(containerId) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap) return;
+  const opening = !wrap.classList.contains("open");
+  document.querySelectorAll(".ss-wrap.open").forEach((el) => el.classList.remove("open"));
+  if (opening) {
+    wrap.classList.add("open");
+    const inp = wrap.querySelector(".ss-search");
+    if (inp) inp.focus();
+  }
+}
+
+function ssFilter(containerId, q) {
+  const reg = _ssRegistry[containerId];
+  if (!reg) return;
+  reg.query = q;
+  renderSearchSelect(containerId, {
+    ...reg,
+    values: reg.multiple ? Array.from(reg.selected) : undefined,
+    value: reg.multiple ? undefined : reg.selected,
+  });
+}
+
+function ssToggleOpt(containerId, valStr) {
+  const reg = _ssRegistry[containerId];
+  if (!reg) return;
+  if (reg.multiple) {
+    if (reg.selected.has(valStr)) reg.selected.delete(valStr);
+    else reg.selected.add(valStr);
+    const vals = Array.from(reg.selected);
+    renderSearchSelect(containerId, { ...reg, values: vals });
+    if (reg.onChange) reg.onChange(vals);
+  } else {
+    reg.selected = valStr;
+    reg.query = "";
+    const wrap = document.getElementById(containerId);
+    if (wrap) wrap.classList.remove("open");
+    renderSearchSelect(containerId, { ...reg, value: valStr });
+    if (reg.onChange) reg.onChange(valStr);
+  }
+}
+
+function ssGetValues(containerId) {
+  const reg = _ssRegistry[containerId];
+  if (!reg) return [];
+  return reg.multiple ? Array.from(reg.selected) : [reg.selected];
+}
+
+async function openUserModal(userId = null) {
+  if (!state.resourceGroups) await loadResourceGroups();
   document.getElementById("userForm").reset();
   document.getElementById("editUserId").value = userId || "";
-  const nameGrp = document.getElementById("newUserNameGroup");
   const nameInp = document.getElementById("newUserName");
   const pwInp = document.getElementById("newUserPass");
   const pwHint = document.getElementById("newUserPwHint");
+  let userGids = [];
   if (userId) {
     const u = (state.users || []).find((x) => x.id === userId);
     if (!u) return;
@@ -2176,6 +2315,7 @@ function openUserModal(userId = null) {
     document.getElementById("newUserRole").value = u.role || "member";
     pwInp.required = false;
     pwHint.textContent = "(留空不修改)";
+    userGids = (u.group_ids || []).map(String);
   } else {
     document.getElementById("userModalTitle").textContent = "新增用户";
     nameInp.disabled = false;
@@ -2183,6 +2323,12 @@ function openUserModal(userId = null) {
     pwInp.required = true;
     pwHint.textContent = "*";
   }
+  renderSearchSelect("userGroupsSelect", {
+    multiple: true,
+    placeholder: "搜索并选择所属资源组...",
+    options: (state.resourceGroups || []).map((g) => ({ value: String(g.id), label: g.name })),
+    values: userGids,
+  });
   openModal("userModal");
 }
 
@@ -2198,7 +2344,7 @@ async function loadUsers() {
         <td><strong>#${u.id} ${esc(u.username)}</strong>${isSelf ? ` <span class="badge badge-cyan" style="min-width:44px;margin-left:4px;">当前</span>` : ""}</td>
         <td>${esc(u.display_name)}</td>
         <td class="mono" style="font-size:12px;color:var(--text-muted);">${esc(u.email || "-")}</td>
-        <td><span class="badge ${u.role === "admin" ? "badge-purple" : "badge-cyan"}">${esc(u.role)}</span></td>
+        <td style="font-size:12.5px;color:${u.role === "admin" ? "#c4b5fd" : "var(--text-muted)"};">${u.role === "admin" ? "管理员" : "普通成员"}</td>
         <td>${u.is_active ? `<span class="badge badge-online">正常</span>` : `<span class="badge badge-offline">已禁用</span>`}</td>
         <td class="mono">${esc(fmtTime(u.last_login_at))}</td>
         <td>
@@ -2222,12 +2368,14 @@ async function loadUsers() {
 async function submitCreateUser(e) {
   e.preventDefault();
   const editId = document.getElementById("editUserId").value;
+  const groupIds = ssGetValues("userGroupsSelect").map(Number).filter(Boolean);
   try {
     if (editId) {
       const payload = {
         display_name: document.getElementById("newUserDisplay").value.trim(),
         email: document.getElementById("newUserEmail").value.trim(),
         role: document.getElementById("newUserRole").value,
+        group_ids: groupIds,
       };
       const pw = document.getElementById("newUserPass").value;
       if (pw) payload.password = pw;
@@ -2247,6 +2395,7 @@ async function submitCreateUser(e) {
           email: document.getElementById("newUserEmail").value.trim(),
           password: document.getElementById("newUserPass").value,
           role: document.getElementById("newUserRole").value,
+          group_ids: groupIds,
         }),
       });
       toast("用户创建成功", "success");
@@ -2259,46 +2408,73 @@ async function submitCreateUser(e) {
   }
 }
 
-/* ---------------- Resource Groups & SMTP Settings (Admin) ---------------- */
+/* ---------------- Resource Groups (Dedicated Card Page) & SMTP ---------------- */
 async function loadResourceGroups() {
   try {
     const res = await api("/api/resource-groups");
     state.resourceGroups = res.groups || [];
-    renderResourceGroupsTable();
+    renderResourceGroupsGrid();
     syncDashboardScopeOptions();
   } catch {}
 }
 
-function renderResourceGroupsTable() {
-  const tbody = document.getElementById("resourceGroupsTableBody");
-  const sum = document.getElementById("resourceGroupsSummary");
+function renderResourceGroupsGrid() {
+  const grid = document.getElementById("resourceGroupsGrid");
+  const addBtn = document.getElementById("groupsAddBtn");
+  const isAdmin = !!(state.user && state.user.role === "admin");
+  if (addBtn) addBtn.style.display = isAdmin ? "inline-flex" : "none";
+  if (!grid) return;
   const groups = state.resourceGroups || [];
-  if (sum) sum.textContent = `${groups.length} 个资源组`;
-  if (!tbody) return;
   if (!groups.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">暂无资源组，点击右上角「+ 新建资源组」创建</td></tr>`;
+    grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;">${isAdmin ? "暂无资源组，点击右上角「+ 新建资源组」创建" : "您暂未被分配到任何资源组"}</div>`;
     return;
   }
-  const srvMap = Object.fromEntries((state.servers || []).map((s) => [s.id, s.name]));
-  const colabMap = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a.email]));
-  tbody.innerHTML = groups
+  const srvMap = Object.fromEntries((state.servers || []).map((s) => [s.id, s]));
+  const colabMap = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a]));
+  grid.innerHTML = groups
     .map((g) => {
-      const mTxt = (g.members || []).map((m) => m.username).join(", ") || "-";
-      const sTxt = (g.server_ids || []).map((id) => srvMap[id] || `#${id}`).join(", ") || "-";
-      const cTxt = (g.colab_account_ids || []).map((id) => colabMap[id] || `#${id}`).join(", ") || "-";
+      const membersHtml = (g.members || []).length
+        ? g.members.map((m) => `<span class="rg-pill">${esc(m.display_name || m.username)}</span>`).join("")
+        : `<span style="color:var(--text-muted);font-size:12px;">暂无成员</span>`;
+      const srvsHtml = (g.server_ids || []).length
+        ? g.server_ids
+            .map((id) => {
+              const s = srvMap[id];
+              const on = s && s.status === "online";
+              return `<span class="rg-pill"><span class="rg-dot ${on ? "on" : ""}"></span>${esc(s ? s.name : `#${id}`)}</span>`;
+            })
+            .join("")
+        : `<span style="color:var(--text-muted);font-size:12px;">暂无客机</span>`;
+      const colabsHtml = (g.colab_account_ids || []).length
+        ? g.colab_account_ids
+            .map((id) => {
+              const a = colabMap[id];
+              return `<span class="rg-pill">${esc(a ? a.email : `Colab #${id}`)}</span>`;
+            })
+            .join("")
+        : `<span style="color:var(--text-muted);font-size:12px;">暂无 Colab</span>`;
       return `
-      <tr>
-        <td><strong>${esc(g.name)}</strong>${g.description ? `<div style="font-size:11px;color:var(--text-muted);">${esc(g.description)}</div>` : ""}</td>
-        <td><span class="truncate" data-full="${esc(mTxt)}">${esc(mTxt)}</span></td>
-        <td><span class="truncate" data-full="${esc(sTxt)}">${esc(sTxt)}</span></td>
-        <td><span class="truncate" data-full="${esc(cTxt)}">${esc(cTxt)}</span></td>
-        <td>
-          <div class="action-row">
-            <button type="button" class="btn btn-xs" onclick="openResourceGroupModal(${g.id})">编辑</button>
-            <button type="button" class="btn btn-xs btn-danger" onclick="deleteResourceGroup(${g.id}, '${esc(g.name)}')">删除</button>
+      <div class="rg-card">
+        <div class="rg-card-head">
+          <div>
+            <div class="rg-card-title">${esc(g.name)}</div>
+            ${g.description ? `<div class="rg-card-desc">${esc(g.description)}</div>` : ""}
           </div>
-        </td>
-      </tr>`;
+          ${isAdmin ? `<div class="action-row"><button type="button" class="btn btn-xs" onclick="openResourceGroupModal(${g.id})">编辑</button><button type="button" class="btn btn-xs btn-danger" onclick="deleteResourceGroup(${g.id}, '${esc(g.name)}')">删除</button></div>` : ""}
+        </div>
+        <div>
+          <div class="rg-sec-label">成员 (${(g.members || []).length})</div>
+          <div class="rg-pill-list">${membersHtml}</div>
+        </div>
+        <div>
+          <div class="rg-sec-label">客机设备 (${(g.server_ids || []).length})</div>
+          <div class="rg-pill-list">${srvsHtml}</div>
+        </div>
+        <div>
+          <div class="rg-sec-label">Colab 账号 (${(g.colab_account_ids || []).length})</div>
+          <div class="rg-pill-list">${colabsHtml}</div>
+        </div>
+      </div>`;
     })
     .join("");
 }
@@ -2313,23 +2489,24 @@ async function openResourceGroupModal(groupId = null) {
   document.getElementById("rgName").value = g ? g.name : "";
   document.getElementById("rgDesc").value = g ? g.description || "" : "";
 
-  const mSet = new Set((g && g.member_ids) || []);
-  const sSet = new Set((g && g.server_ids) || []);
-  const cSet = new Set((g && g.colab_account_ids) || []);
-
-  document.getElementById("rgMembersGrid").innerHTML = (state.users || [])
-    .map((u) => `<label class="check-item"><input type="checkbox" name="rg_member" value="${u.id}" ${mSet.has(u.id) ? "checked" : ""} /><span>${esc(u.username)}</span></label>`)
-    .join("") || `<span style="color:var(--text-muted);font-size:12px;">暂无用户</span>`;
-
-  document.getElementById("rgServersGrid").innerHTML = (state.servers || [])
-    .filter((s) => (s.provider || "ssh") !== "colab")
-    .map((s) => `<label class="check-item"><input type="checkbox" name="rg_server" value="${s.id}" ${sSet.has(s.id) ? "checked" : ""} /><span>${esc(s.name)}</span></label>`)
-    .join("") || `<span style="color:var(--text-muted);font-size:12px;">暂无客机</span>`;
-
-  document.getElementById("rgColabGrid").innerHTML = (state.colabAccounts || [])
-    .map((a) => `<label class="check-item"><input type="checkbox" name="rg_colab" value="${a.id}" ${cSet.has(a.id) ? "checked" : ""} /><span>${esc(a.email)}</span></label>`)
-    .join("") || `<span style="color:var(--text-muted);font-size:12px;">暂无 Colab 账号</span>`;
-
+  renderSearchSelect("rgMembersSelect", {
+    multiple: true,
+    placeholder: "搜索并选择成员用户...",
+    options: (state.users || []).map((u) => ({ value: String(u.id), label: u.username, sub: u.display_name !== u.username ? u.display_name : "" })),
+    values: ((g && g.member_ids) || []).map(String),
+  });
+  renderSearchSelect("rgServersSelect", {
+    multiple: true,
+    placeholder: "搜索并选择客机节点...",
+    options: (state.servers || []).filter((s) => (s.provider || "ssh") !== "colab").map((s) => ({ value: String(s.id), label: s.name, sub: s.host })),
+    values: ((g && g.server_ids) || []).map(String),
+  });
+  renderSearchSelect("rgColabSelect", {
+    multiple: true,
+    placeholder: "搜索并选择 Colab 账号...",
+    options: (state.colabAccounts || []).map((a) => ({ value: String(a.id), label: a.email, sub: `${Number(a.current_balance || 0).toFixed(1)} CU` })),
+    values: ((g && g.colab_account_ids) || []).map(String),
+  });
   openModal("resourceGroupModal");
 }
 
@@ -2339,9 +2516,9 @@ async function submitResourceGroupForm(e) {
   const payload = {
     name: document.getElementById("rgName").value.trim(),
     description: document.getElementById("rgDesc").value.trim(),
-    member_ids: Array.from(document.querySelectorAll("input[name='rg_member']:checked")).map((i) => Number(i.value)),
-    server_ids: Array.from(document.querySelectorAll("input[name='rg_server']:checked")).map((i) => Number(i.value)),
-    colab_account_ids: Array.from(document.querySelectorAll("input[name='rg_colab']:checked")).map((i) => Number(i.value)),
+    member_ids: ssGetValues("rgMembersSelect").map(Number).filter(Boolean),
+    server_ids: ssGetValues("rgServersSelect").map(Number).filter(Boolean),
+    colab_account_ids: ssGetValues("rgColabSelect").map(Number).filter(Boolean),
   };
   try {
     if (gid) {
@@ -2549,15 +2726,19 @@ function setDashboardScopeFilter(val) {
 }
 
 function syncDashboardScopeOptions() {
-  const sel = document.getElementById("dashboardScopeFilter");
-  if (!sel) return;
-  const cur = state.dashboardScopeFilter || "all";
   const groups = state.resourceGroups || [];
-  sel.innerHTML =
-    `<option value="all">全部可见资源</option>` +
-    `<option value="mine">仅我的资源</option>` +
-    groups.map((g) => `<option value="group:${g.id}">资源组: ${esc(g.name)}</option>`).join("");
-  sel.value = cur;
+  const opts = [
+    { value: "all", label: "全部可见资源" },
+    { value: "mine", label: "仅我的资源" },
+    ...groups.map((g) => ({ value: `group:${g.id}`, label: `资源组: ${g.name}` })),
+  ];
+  renderSearchSelect("ssDashboardScope", {
+    multiple: false,
+    placeholder: "全部可见资源",
+    options: opts,
+    value: state.dashboardScopeFilter || "all",
+    onChange: (val) => setDashboardScopeFilter(val),
+  });
 }
 
 function setDashboardProviderFilter(mode) {
@@ -3071,7 +3252,7 @@ function renderServersTable() {
             <span class="drag-handle" title="拖动调整客机顺序">${gripSvg}</span>
             <div>
               <div style="font-weight:600;">${esc(s.name)}${s.use_proxy ? ` <span class="badge badge-purple" style="min-width:40px;height:18px;line-height:18px;font-size:10px;margin-left:4px;" data-tip="代理: ${esc(s.proxy_name || "自定义")} (${esc(s.proxy_url || "系统代理")})">${esc(s.proxy_name || "代理")}</span>` : ""}</div>
-              <div class="mono" style="color:var(--text-muted);font-size:11px;">${esc(s.username)}@${esc(s.host)}:${s.port}</div>
+              <div class="mono" style="color:var(--text-muted);font-size:11px;">${esc(s.username)}@${esc(s.host)}:${s.port}${s.owner_username ? ` · 添加人 ${esc(s.owner_username)}` : ""}</div>
             </div>
           </div>
         </td>

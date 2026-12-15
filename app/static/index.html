@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261215a" />
+  <link rel="stylesheet" href="static/styles.css?v=20261215b" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -69,6 +69,10 @@
       <button class="nav-btn" data-view="servers">
         <svg class="nav-icon" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
         <span class="nav-label">算力管理</span>
+      </button>
+      <button class="nav-btn" data-view="groups">
+        <svg class="nav-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span class="nav-label">资源组</span>
       </button>
       <button class="nav-btn" data-view="tasks">
         <svg class="nav-icon" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -159,10 +163,7 @@
           <button type="button" class="chip active" data-provider="all" onclick="setDashboardProviderFilter('all')">全部</button>
           <button type="button" class="chip" data-provider="ssh" onclick="setDashboardProviderFilter('ssh')">客机</button>
           <button type="button" class="chip" data-provider="colab" onclick="setDashboardProviderFilter('colab')">Colab</button>
-          <select id="dashboardScopeFilter" onchange="setDashboardScopeFilter(this.value)" style="width:auto;min-width:130px;height:28px;padding:0 10px;font-size:12px;">
-            <option value="all">全部可见资源</option>
-            <option value="mine">仅我的资源</option>
-          </select>
+          <div class="ss-wrap" id="ssDashboardScope"></div>
         </div>
       </div>
       <div class="server-grid" id="dashboardServers">
@@ -264,12 +265,8 @@
         <button class="chip" data-status="completed">已完成</button>
         <button class="chip" data-status="failed">失败</button>
         <button class="chip" data-status="stopped">已停止</button>
-        <select id="taskUserFilter" onchange="setTaskUserFilter(this.value)" style="display:none;width:auto;min-width:110px;height:30px;padding:0 10px;font-size:12px;">
-          <option value="">全部用户</option>
-        </select>
-        <select id="taskServerFilter" onchange="setTaskServerFilter(this.value)" style="width:auto;min-width:130px;height:30px;padding:0 10px;font-size:12px;margin-left:auto;">
-          <option value="">全部算力</option>
-        </select>
+        <div class="ss-wrap" id="ssTaskUser" style="display:none;margin-left:auto;"></div>
+        <div class="ss-wrap" id="ssTaskServer"></div>
       </div>
 
       <div class="card tasks-card">
@@ -441,6 +438,21 @@
       </div>
     </section>
 
+    <!-- 6.5 Resource Groups (All Users: View Own; Admin: Manage All) -->
+    <section id="view-groups" class="view">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">资源组</h1>
+        </div>
+        <div class="header-actions">
+          <button type="button" class="btn btn-primary" id="groupsAddBtn" style="display:none;" onclick="openResourceGroupModal()">+ 新建资源组</button>
+        </div>
+      </div>
+      <div class="rg-grid" id="resourceGroupsGrid">
+        <div class="card empty-state" style="grid-column:1/-1;"><span class="loading-inline"><span class="spinner"></span> 正在加载资源组...</span></div>
+      </div>
+    </section>
+
     <!-- 7. Users (Admin) -->
     <section id="view-users" class="view">
       <div class="page-header">
@@ -470,37 +482,6 @@
               <tr><td colspan="7" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载用户列表...</span></td></tr>
             </tbody>
           </table>
-        </div>
-      </div>
-
-      <!-- Resource Groups Card (Admin) -->
-      <div class="card collapse-card" id="resourceGroupsCard" style="margin-top:16px;">
-        <div class="collapse-head" onclick="toggleComputeCard('resourceGroupsCard')">
-          <div class="collapse-title-wrap">
-            <div class="card-title">资源组管理</div>
-            <span class="collapse-summary mono" id="resourceGroupsSummary"></span>
-          </div>
-          <div class="action-row" onclick="event.stopPropagation()">
-            <button type="button" class="btn btn-xs btn-primary" onclick="openResourceGroupModal()">+ 新建资源组</button>
-          </div>
-        </div>
-        <div class="collapse-body">
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>资源组名称</th>
-                  <th>成员用户</th>
-                  <th>分配客机</th>
-                  <th>分配 Colab</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="resourceGroupsTableBody">
-                <tr><td colspan="5" class="empty-state">暂无资源组</td></tr>
-              </tbody>
-            </table>
-          </div>
         </div>
       </div>
 
@@ -1133,8 +1114,12 @@
               <input type="text" id="newUserDisplay" placeholder="例如 Bob" />
             </div>
             <div class="form-group full">
-              <label>邮箱（用于 24h 到期邮件提醒）</label>
+              <label>邮箱</label>
               <input type="text" id="newUserEmail" placeholder="例如 bob@example.com" />
+            </div>
+            <div class="form-group full">
+              <label>所属资源组</label>
+              <div class="ss-wrap ss-full" id="userGroupsSelect"></div>
             </div>
             <div class="form-group">
               <label>密码 <span id="newUserPwHint">*</span></label>
@@ -1176,15 +1161,15 @@
           </div>
           <div class="form-group">
             <label>成员用户</label>
-            <div class="check-grid" id="rgMembersGrid"></div>
+            <div class="ss-wrap ss-full" id="rgMembersSelect"></div>
           </div>
           <div class="form-group">
-            <label>分配客机节点（一个算力可分配给多个资源组）</label>
-            <div class="check-grid" id="rgServersGrid"></div>
+            <label>分配客机节点</label>
+            <div class="ss-wrap ss-full" id="rgServersSelect"></div>
           </div>
           <div class="form-group" style="margin-bottom:0;">
             <label>分配 Google Colab 账号</label>
-            <div class="check-grid" id="rgColabGrid"></div>
+            <div class="ss-wrap ss-full" id="rgColabSelect"></div>
           </div>
         </div>
       </form>
@@ -1250,6 +1235,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261215a"></script>
+  <script src="static/app.js?v=20261215b"></script>
 </body>
 </html>

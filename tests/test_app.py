@@ -88,7 +88,20 @@ def test_multi_user_shared_resources_and_audit_logs(client: TestClient):
         json={"name": "shared-node", "host": "10.0.0.10", "username": "root", "password": "pw"},
     ).json()
 
-    # Alice can see the shared server and create a task on it
+    # Before resource group assignment, Alice cannot see admin's private server
+    servers_for_alice = client.get(f"{PREFIX}/api/servers", headers=alice_h).json()
+    assert len(servers_for_alice) == 0
+
+    # Admin assigns Alice and the server to a resource group
+    alice_id = r_create.json()["id"]
+    rg = client.post(
+        f"{PREFIX}/api/resource-groups",
+        headers=admin_h,
+        json={"name": "lab-group", "member_ids": [alice_id], "server_ids": [s["id"]], "colab_account_ids": []},
+    )
+    assert rg.status_code == 200
+
+    # Now Alice can see the shared server and create a task on it
     servers_for_alice = client.get(f"{PREFIX}/api/servers", headers=alice_h).json()
     assert len(servers_for_alice) == 1
     assert servers_for_alice[0]["id"] == s["id"]
