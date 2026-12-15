@@ -689,20 +689,36 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 #view-mcp tbody tr {
   height: 46px;
 }
-#view-servers th:nth-child(1), #view-servers td:nth-child(1) { width: 22%; }
-#view-servers th:nth-child(2), #view-servers td:nth-child(2) { width: 8%; }
-#view-servers th:nth-child(3), #view-servers td:nth-child(3) { width: 8%; }
-#view-servers th:nth-child(4), #view-servers td:nth-child(4) { width: 14%; }
-#view-servers th:nth-child(5), #view-servers td:nth-child(5) { width: 16%; }
-#view-servers th:nth-child(6), #view-servers td:nth-child(6) { width: 9%; }
-#view-servers th:nth-child(7), #view-servers td:nth-child(7) { width: 23%; min-width: 220px; }
+#view-servers th:nth-child(1), #view-servers td:nth-child(1) { width: 20%; }
+#view-servers th:nth-child(2), #view-servers td:nth-child(2) { width: 7%; }
+#view-servers th:nth-child(3), #view-servers td:nth-child(3) { width: 7%; }
+#view-servers th:nth-child(4), #view-servers td:nth-child(4) { width: 7%; }
+#view-servers th:nth-child(5), #view-servers td:nth-child(5) { width: 13%; }
+#view-servers th:nth-child(6), #view-servers td:nth-child(6) { width: 15%; }
+#view-servers th:nth-child(7), #view-servers td:nth-child(7) { width: 8%; }
+#view-servers th:nth-child(8), #view-servers td:nth-child(8) { width: 23%; min-width: 225px; }
 
-#colabAccountsTable th:nth-child(1), #colabAccountsTable td:nth-child(1) { width: 32%; }
-#colabAccountsTable th:nth-child(2), #colabAccountsTable td:nth-child(2) { width: 15%; }
+#colabAccountsTable th:nth-child(1), #colabAccountsTable td:nth-child(1) { width: 26%; }
+#colabAccountsTable th:nth-child(2), #colabAccountsTable td:nth-child(2) { width: 9%; }
 #colabAccountsTable th:nth-child(3), #colabAccountsTable td:nth-child(3) { width: 13%; }
-#colabAccountsTable th:nth-child(4), #colabAccountsTable td:nth-child(4) { width: 10%; }
-#colabAccountsTable th:nth-child(5), #colabAccountsTable td:nth-child(5) { width: 17%; }
-#colabAccountsTable th:nth-child(6), #colabAccountsTable td:nth-child(6) { width: 13%; min-width: 116px; }
+#colabAccountsTable th:nth-child(4), #colabAccountsTable td:nth-child(4) { width: 12%; }
+#colabAccountsTable th:nth-child(5), #colabAccountsTable td:nth-child(5) { width: 10%; }
+#colabAccountsTable th:nth-child(6), #colabAccountsTable td:nth-child(6) { width: 16%; }
+#colabAccountsTable th:nth-child(7), #colabAccountsTable td:nth-child(7) { width: 14%; min-width: 116px; }
+
+.tip-vlist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 130px;
+}
+.tip-vitem {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  white-space: nowrap;
+}
 
 /* 算力管理: viewport-locked 50/50 split with internal table scrolling */
 #view-servers.active {

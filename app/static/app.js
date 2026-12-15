@@ -66,30 +66,32 @@ function fmtDateTimeShort(ts) {
   }
 
   document.addEventListener("mouseover", (e) => {
-    let target = e.target.closest("[data-tip], .truncate, .truncate-cmd");
+    let target = e.target.closest("[data-tip-html], [data-tip], .truncate, .truncate-cmd");
+    let htmlTip = "";
     let text = "";
     if (target) {
+      htmlTip = target.getAttribute("data-tip-html") || "";
       text = target.getAttribute("data-tip") || "";
-      if (!text && (target.classList.contains("truncate") || target.classList.contains("truncate-cmd"))) {
+      if (!htmlTip && !text && (target.classList.contains("truncate") || target.classList.contains("truncate-cmd"))) {
         if (target.scrollWidth > target.clientWidth + 1) {
           text = target.getAttribute("data-full") || target.textContent.trim();
         }
       }
     }
-    if (!text) {
+    if (!htmlTip && !text) {
       const td = e.target.closest("td");
       if (td && !td.querySelector("button") && td.scrollWidth > td.clientWidth + 1) {
         target = td;
         text = td.getAttribute("data-full") || td.textContent.replace(/\s+/g, " ").trim();
       }
     }
-    if (!text || !target) return;
+    if ((!htmlTip && !text) || !target) return;
     activeEl = target;
-    const isTruncated =
-      !target.getAttribute("data-tip") &&
-      (target.classList.contains("truncate") || target.classList.contains("truncate-cmd") || target.tagName === "TD") &&
-      target.scrollWidth > target.clientWidth + 1;
-    tip.textContent = text;
+    if (htmlTip) {
+      tip.innerHTML = htmlTip;
+    } else {
+      tip.textContent = text;
+    }
     tip.style.display = "block";
     positionTip(e);
   });
@@ -2555,12 +2557,12 @@ function renderResourceGroupsGrid() {
   }
   const srvMap = Object.fromEntries((state.servers || []).map((s) => [s.id, s]));
   const colabMap = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a]));
-  const renderLimitedPills = (items, emptyText, renderOne, getLabel, maxShow = 3) => {
+  const renderLimitedPills = (items, emptyText, renderOne, renderTipItem, maxShow = 3) => {
     if (!items.length) return `<span style="color:var(--text-muted);font-size:12px;">${emptyText}</span>`;
     const shown = items.slice(0, maxShow).map(renderOne).join("");
     if (items.length <= maxShow) return shown;
-    const allNames = items.map(getLabel).join("、");
-    return `${shown}<span class="rg-pill rg-pill-more" data-tip="${esc(allNames)}">+${items.length - maxShow} ...</span>`;
+    const tipHtml = `<div class="tip-vlist">${items.map(renderTipItem).join("")}</div>`;
+    return `${shown}<span class="rg-pill rg-pill-more" data-tip-html="${esc(tipHtml)}">+${items.length - maxShow} ...</span>`;
   };
   grid.innerHTML = groups
     .map((g) => {
@@ -2568,7 +2570,7 @@ function renderResourceGroupsGrid() {
         g.members || [],
         "暂无成员",
         (m) => `<span class="rg-pill" data-tip="${esc(m.display_name || m.username)}">${esc(m.display_name || m.username)}</span>`,
-        (m) => m.display_name || m.username,
+        (m) => `<div class="tip-vitem"><span>${esc(m.display_name || m.username)}</span></div>`,
         3
       );
       const srvsHtml = renderLimitedPills(
@@ -2578,9 +2580,14 @@ function renderResourceGroupsGrid() {
           const s = srvMap[id];
           const on = s && s.status === "online";
           const name = s ? s.name : `#${id}`;
-          return `<span class="rg-pill" data-tip="${esc(name)}"><span class="rg-dot ${on ? "on" : ""}"></span>${esc(name)}</span>`;
+          return `<span class="rg-pill" data-tip="${esc(name)} (${on ? "在线" : "离线"})"><span class="rg-dot ${on ? "on" : ""}"></span>${esc(name)}</span>`;
         },
-        (id) => (srvMap[id] ? srvMap[id].name : `#${id}`),
+        (id) => {
+          const s = srvMap[id];
+          const on = s && s.status === "online";
+          const name = s ? s.name : `#${id}`;
+          return `<div class="tip-vitem"><span class="rg-dot ${on ? "on" : ""}"></span><span style="color:${on ? "#e2e8f0" : "#94a3b8"};">${esc(name)}</span><span style="margin-left:auto;font-size:11px;color:${on ? "#34d399" : "#94a3b8"};">${on ? "在线" : "离线"}</span></div>`;
+        },
         3
       );
       const colabsHtml = renderLimitedPills(
@@ -2588,11 +2595,16 @@ function renderResourceGroupsGrid() {
         "暂无 Colab",
         (id) => {
           const a = colabMap[id];
-          const name = a ? a.email : `Colab #${id}`;
-          return `<span class="rg-pill" style="max-width:175px;" data-tip="${esc(name)}">${esc(name)}</span>`;
+          const full = a ? a.email : `Colab #${id}`;
+          const shortName = full.includes("@") ? full.split("@")[0] : full;
+          return `<span class="rg-pill" data-tip="${esc(full)}">${esc(shortName)}</span>`;
         },
-        (id) => (colabMap[id] ? colabMap[id].email : `Colab #${id}`),
-        2
+        (id) => {
+          const a = colabMap[id];
+          const full = a ? a.email : `Colab #${id}`;
+          return `<div class="tip-vitem"><span>${esc(full)}</span></div>`;
+        },
+        3
       );
       return `
       <div class="rg-card">
