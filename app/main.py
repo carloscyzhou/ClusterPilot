@@ -380,6 +380,7 @@ def create_user(
             password=payload.password,
             display_name=payload.display_name.strip() or payload.username.strip(),
             role=payload.role,
+            email=payload.email.strip(),
         )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail=f"用户名 '{payload.username}' 已存在")
@@ -730,7 +731,10 @@ async def create_server(
         if not (payload.password or ""):
             raise HTTPException(status_code=400, detail="密码登录模式必须提供 SSH 密码")
     try:
-        server = db.create_server(payload.model_dump())
+        srv_data = payload.model_dump()
+        srv_data["owner_user_id"] = int(user["id"])
+        srv_data["owner_username"] = user["username"]
+        server = db.create_server(srv_data)
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail=f"服务器名称 '{payload.name}' 已存在")
     audit_web(
@@ -774,6 +778,8 @@ async def update_server(
     existing = db.get_server(server_id, include_password=True)
     if not existing:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, existing):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可修改此节点")
     updates = payload.model_dump(exclude_unset=True)
     target_auth = updates.get("auth_type") or existing.get("auth_type") or "password"
     if target_auth == "key":
@@ -1535,6 +1541,8 @@ async def bind_colab_account_api(
         raise HTTPException(status_code=400, detail=str(exc))
 
     tok_info["proxy_id"] = proxy_id
+    tok_info["owner_user_id"] = int(user["id"])
+    tok_info["owner_username"] = user["username"]
     acc = db.upsert_colab_account(tok_info)
 
     # Best-effort initial CCU balance sync
@@ -1772,6 +1780,142 @@ async def start_colab_server_api(
         asyncio.create_task(_probe_once())
     ws_manager.schedule_broadcast()
     return {"ok": True, "server": updated}
+
+
+# ---------------- Resource Groups, Server History, Queue Reorder & SMTP ----------------
+
+@api_router.get("/api/resource-groups")
+async def list_resource_groups_api(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    groups = db.list_resource_groups()
+    if user.get("role") != "admin":
+        uid = int(user["id"])
+        groups = [g for g in groups if uid in (g.get("member_ids") or [])]
+    return {"groups": groups}
+
+
+@api_router.post("/api/resource-groups")
+async def create_resource_group_api(
+    payload: Dict[str, Any],
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="资源组名称不能为空")
+    try:
+        grp = db.create_resource_group(
+            name=name,
+            description=str(payload.get("description") or ""),
+            member_ids=[int(x) for x in (payload.get("member_ids") or [])],
+            server_ids=[int(x) for x in (payload.get("server_ids") or [])],
+            colab_account_ids=[int(x) for x in (payload.get("colab_account_ids") or [])],
+            created_by_user_id=int(admin["id"]),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"资源组 '{name}' 已存在")
+    audit_web(admin, "group.create", target_type="group", target_id=grp["id"], target_name=grp["name"], request=request)
+    ws_manager.schedule_broadcast()
+    return {"group": grp}
+
+
+@api_router.post("/api/resource-groups/{group_id}/update")
+async def update_resource_group_api(
+    group_id: int,
+    payload: Dict[str, Any],
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    try:
+        grp = db.update_resource_group(group_id, payload)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="资源组名称冲突")
+    if not grp:
+        raise HTTPException(status_code=404, detail="资源组不存在")
+    audit_web(admin, "group.update", target_type="group", target_id=group_id, target_name=grp["name"], request=request)
+    ws_manager.schedule_broadcast()
+    return {"group": grp}
+
+
+@api_router.post("/api/resource-groups/{group_id}/delete")
+async def delete_resource_group_api(
+    group_id: int,
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    ok = db.delete_resource_group(group_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="资源组不存在")
+    audit_web(admin, "group.delete", target_type="group", target_id=group_id, request=request)
+    ws_manager.schedule_broadcast()
+    return {"ok": True}
+
+
+@api_router.get("/api/servers/{server_id}/history")
+async def get_server_history_api(
+    server_id: int,
+    limit: int = Query(default=60, ge=1, le=300),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    srv = db.get_server(server_id)
+    if not srv:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    return {"history": db.list_server_task_history(server_id, limit=limit)}
+
+
+@api_router.post("/api/tasks/reorder")
+async def reorder_tasks_api(
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    task_ids = [int(x) for x in (payload.get("task_ids") or [])]
+    if not task_ids:
+        return {"ok": True}
+    # Admin or owners of the target servers may reorder queued tasks
+    if user.get("role") != "admin":
+        owned_sids = {int(s["id"]) for s in db.list_servers() if db.can_manage_server(user, s)}
+        if not owned_sids:
+            raise HTTPException(status_code=403, detail="仅管理员或算力创建人可调整任务队列顺序")
+    db.reorder_queued_tasks(task_ids)
+    audit_web(user, "task.reorder", target_type="task", detail=f"order={task_ids[:20]}", request=request)
+    ws_manager.schedule_broadcast()
+    return {"ok": True}
+
+
+@api_router.get("/api/settings/smtp")
+async def get_smtp_settings_api(_admin: Dict[str, Any] = Depends(require_admin)) -> Dict[str, Any]:
+    return {"smtp": db.get_smtp_config(include_password=False)}
+
+
+@api_router.post("/api/settings/smtp")
+async def update_smtp_settings_api(
+    payload: Dict[str, Any],
+    request: Request,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    cfg = db.set_smtp_config(payload)
+    audit_web(admin, "smtp.update", target_type="settings", detail=f"enabled={cfg['enabled']} host={cfg['host']}", request=request)
+    return {"ok": True, "smtp": cfg}
+
+
+@api_router.post("/api/settings/smtp/test")
+async def test_smtp_settings_api(
+    payload: Optional[Dict[str, Any]] = None,
+    admin: Dict[str, Any] = Depends(require_admin),
+) -> Dict[str, Any]:
+    from app.mailer import send_email
+    to_email = str((payload or {}).get("to_email") or admin.get("email") or "").strip()
+    if not to_email:
+        raise HTTPException(status_code=400, detail="请先在当前管理员账号中填写邮箱，或指定测试收件邮箱")
+    ok, msg = await asyncio.to_thread(
+        send_email,
+        [to_email],
+        "[ClusterPilot] SMTP 邮件通知测试",
+        "您好，这是一封来自 ClusterPilot 的测试邮件，说明您的 SMTP 邮件到期提醒配置已生效。",
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "message": msg}
 
 
 app.include_router(api_router)

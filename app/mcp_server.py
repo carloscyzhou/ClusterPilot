@@ -350,6 +350,34 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "list_resource_groups",
+        "description": "列出当前用户可见的资源组（管理员可查看全部资源组及其成员和分配的算力）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_server_history",
+        "description": "查询指定客机/算力节点上的历史任务记录（包含谁跑了什么任务、运行时长、状态与算力消耗）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "目标客机 ID"},
+                "limit": {"type": "integer", "default": 50},
+            },
+            "required": ["server_id"],
+        },
+    },
+    {
+        "name": "reorder_task_queue",
+        "description": "调整排队中任务的执行顺序（仅管理员或资源创建人可调用）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_ids": {"type": "array", "items": {"type": "integer"}, "description": "按期望执行顺序排列的 queued 任务 ID 列表"},
+            },
+            "required": ["task_ids"],
+        },
+    },
+    {
         "name": "list_audit_logs",
         "description": "查询系统操作审计日志，可按操作人用户名、来源（web/mcp）或动作过滤。",
         "inputSchema": {
@@ -370,6 +398,7 @@ def _cluster_summary_data() -> Dict[str, Any]:
     tasks = db.list_tasks()
     online = [s for s in servers if s["status"] == "online"]
     expired = [s for s in servers if s.get("is_expired")]
+    expiring_soon = [s for s in servers if s.get("is_expiring_soon")]
     total_gpus = sum(len((s.get("last_metrics") or {}).get("gpus") or []) for s in online)
     allocated_gpus = sum(len(db.get_allocated_gpus_on_server(int(s["id"]))) for s in online)
     occ_running = sum(1 for s in servers if s.get("occupancy_status") == "running")
@@ -395,6 +424,7 @@ def _cluster_summary_data() -> Dict[str, Any]:
         "servers_online": len(online),
         "servers_offline": len(servers) - len(online),
         "servers_expired": len(expired),
+        "servers_expiring_soon": len(expiring_soon),
         "colab_accounts_total": len(colab_accounts),
         "colab_total_balance_cu": colab_total_cu,
         "colab_total_rate_hourly": colab_total_rate,
@@ -912,6 +942,30 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         })
         audit_actor(act, "colab.stop", target_type="server", target_id=sid, target_name=srv["name"])
         return {"ok": True, "message": f"已停机释放 Colab 实例 {srv['name']}"}
+
+    if name == "list_resource_groups":
+        groups = db.list_resource_groups()
+        u = db.get_user(int(act["user_id"])) if act.get("user_id") else None
+        if u and u.get("role") != "admin":
+            uid = int(u["id"])
+            groups = [g for g in groups if uid in (g.get("member_ids") or [])]
+        return {"groups": groups}
+
+    if name == "get_server_history":
+        sid = int(args["server_id"])
+        lim = int(args.get("limit") or 50)
+        return {"server_id": sid, "history": db.list_server_task_history(sid, limit=lim)}
+
+    if name == "reorder_task_queue":
+        u = db.get_user(int(act["user_id"])) if act.get("user_id") else None
+        if u and u.get("role") != "admin":
+            owned = [s for s in db.list_servers() if db.can_manage_server(u, s)]
+            if not owned:
+                return {"ok": False, "error": "仅管理员或算力创建人可调整任务队列顺序"}
+        tids = [int(x) for x in (args.get("task_ids") or [])]
+        db.reorder_queued_tasks(tids)
+        audit_actor(act, "task.reorder", target_type="task", detail=f"order={tids[:20]}")
+        return {"ok": True, "task_ids": tids}
 
     if name == "list_audit_logs":
         logs = db.list_audit_logs(

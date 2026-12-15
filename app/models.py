@@ -146,11 +146,13 @@ class UserCreateRequest(BaseModel):
     username: str = Field(..., min_length=2, max_length=64, pattern="^[a-zA-Z0-9_.-]+$")
     password: str = Field(..., min_length=4, max_length=256)
     display_name: str = Field(default="", max_length=120)
+    email: str = Field(default="", max_length=255)
     role: str = Field(default="member", pattern="^(admin|member)$")
 
 
 class UserUpdateRequest(BaseModel):
     display_name: Optional[str] = Field(default=None, max_length=120)
+    email: Optional[str] = Field(default=None, max_length=255)
     role: Optional[str] = Field(default=None, pattern="^(admin|member)$")
     is_active: Optional[bool] = None
     password: Optional[str] = Field(default=None, min_length=4, max_length=256)

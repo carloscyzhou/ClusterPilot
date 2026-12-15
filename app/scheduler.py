@@ -706,6 +706,8 @@ def dispatch_queued_tasks() -> int:
 
     queued.sort(
         key=lambda t: (
+            0 if int(t.get("queue_order") or 0) > 0 else 1,
+            int(t.get("queue_order") or 0),
             -_effective_priority(t),
             -int(t.get("estimated_duration_minutes", 0)),
             int(t.get("id", 0)),
@@ -1059,6 +1061,13 @@ def poll_all_servers() -> None:
         return
     if len(servers) == 1:
         poll_server(servers[0])
-        return
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
+            list(pool.map(poll_server, servers))
+    try:
+        from app.mailer import check_and_notify_expiring_servers
+        check_and_notify_expiring_servers()
+    except Exception:
+        pass
     with ThreadPoolExecutor(max_workers=min(8, len(servers))) as pool:
         list(pool.map(poll_server, servers))

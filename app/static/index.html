@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261214e" />
+  <link rel="stylesheet" href="static/styles.css?v=20261215a" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -159,6 +159,10 @@
           <button type="button" class="chip active" data-provider="all" onclick="setDashboardProviderFilter('all')">全部</button>
           <button type="button" class="chip" data-provider="ssh" onclick="setDashboardProviderFilter('ssh')">客机</button>
           <button type="button" class="chip" data-provider="colab" onclick="setDashboardProviderFilter('colab')">Colab</button>
+          <select id="dashboardScopeFilter" onchange="setDashboardScopeFilter(this.value)" style="width:auto;min-width:130px;height:28px;padding:0 10px;font-size:12px;">
+            <option value="all">全部可见资源</option>
+            <option value="mine">仅我的资源</option>
+          </select>
         </div>
       </div>
       <div class="server-grid" id="dashboardServers">
@@ -195,7 +199,7 @@
                     <th>名称 / 地址</th>
                     <th>状态</th>
                     <th>环境</th>
-                    <th>到期释放时间</th>
+                    <th>剩余时间</th>
                     <th>GPU</th>
                     <th>当前任务</th>
                     <th>操作</th>
@@ -260,8 +264,11 @@
         <button class="chip" data-status="completed">已完成</button>
         <button class="chip" data-status="failed">失败</button>
         <button class="chip" data-status="stopped">已停止</button>
+        <select id="taskUserFilter" onchange="setTaskUserFilter(this.value)" style="display:none;width:auto;min-width:110px;height:30px;padding:0 10px;font-size:12px;">
+          <option value="">全部用户</option>
+        </select>
         <select id="taskServerFilter" onchange="setTaskServerFilter(this.value)" style="width:auto;min-width:130px;height:30px;padding:0 10px;font-size:12px;margin-left:auto;">
-          <option value="">全部客机</option>
+          <option value="">全部算力</option>
         </select>
       </div>
 
@@ -441,7 +448,7 @@
           <h1 class="page-title">用户管理</h1>
         </div>
         <div class="header-actions">
-          <button class="btn btn-primary" onclick="openModal('userModal')">+ 新增用户</button>
+          <button class="btn btn-primary" onclick="openUserModal()">+ 新增用户</button>
         </div>
       </div>
 
@@ -452,6 +459,7 @@
               <tr>
                 <th>ID / 用户名</th>
                 <th>显示名称</th>
+                <th>邮箱</th>
                 <th>角色</th>
                 <th>状态</th>
                 <th>最近登录</th>
@@ -459,9 +467,88 @@
               </tr>
             </thead>
             <tbody id="usersTableBody">
-              <tr><td colspan="6" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载用户列表...</span></td></tr>
+              <tr><td colspan="7" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载用户列表...</span></td></tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Resource Groups Card (Admin) -->
+      <div class="card collapse-card" id="resourceGroupsCard" style="margin-top:16px;">
+        <div class="collapse-head" onclick="toggleComputeCard('resourceGroupsCard')">
+          <div class="collapse-title-wrap">
+            <div class="card-title">资源组管理</div>
+            <span class="collapse-summary mono" id="resourceGroupsSummary"></span>
+          </div>
+          <div class="action-row" onclick="event.stopPropagation()">
+            <button type="button" class="btn btn-xs btn-primary" onclick="openResourceGroupModal()">+ 新建资源组</button>
+          </div>
+        </div>
+        <div class="collapse-body">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>资源组名称</th>
+                  <th>成员用户</th>
+                  <th>分配客机</th>
+                  <th>分配 Colab</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="resourceGroupsTableBody">
+                <tr><td colspan="5" class="empty-state">暂无资源组</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- SMTP Email Reminder Settings Card (Admin) -->
+      <div class="card collapse-card collapsed" id="smtpSettingsCard" style="margin-top:16px;">
+        <div class="collapse-head" onclick="toggleComputeCard('smtpSettingsCard')">
+          <div class="collapse-title-wrap">
+            <div class="card-title">SMTP 到期邮件提醒配置</div>
+            <span class="collapse-summary" id="smtpStatusSummary"></span>
+          </div>
+          <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </div>
+        <div class="collapse-body" style="padding:14px 18px;">
+          <form id="smtpForm" onsubmit="saveSmtpSettings(event)">
+            <div class="form-grid">
+              <div class="form-group">
+                <label>SMTP 服务器 *</label>
+                <input type="text" id="smtpHost" placeholder="例如 smtp.qq.com 或 smtp.gmail.com" />
+              </div>
+              <div class="form-group">
+                <label>端口</label>
+                <input type="number" id="smtpPort" value="465" min="1" max="65535" />
+              </div>
+              <div class="form-group">
+                <label>SMTP 用户名</label>
+                <input type="text" id="smtpUser" placeholder="发件人登录账号" />
+              </div>
+              <div class="form-group">
+                <label>SMTP 密码 / 授权码</label>
+                <input type="password" id="smtpPass" autocomplete="new-password" placeholder="留空不修改已保存密码" />
+              </div>
+              <div class="form-group full">
+                <label>发件人邮箱 (From)</label>
+                <input type="text" id="smtpFrom" placeholder="留空默认使用 SMTP 用户名" />
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;flex-wrap:wrap;">
+              <div class="action-row" style="gap:16px;">
+                <label class="switch"><input type="checkbox" id="smtpEnabled" /><span class="switch-track"></span><span>启用 24h 到期提醒</span></label>
+                <label class="switch"><input type="checkbox" id="smtpSsl" checked /><span class="switch-track"></span><span>SSL (465)</span></label>
+                <label class="switch"><input type="checkbox" id="smtpTls" /><span class="switch-track"></span><span>STARTTLS (587)</span></label>
+              </div>
+              <div class="action-row">
+                <button type="button" class="btn btn-sm" onclick="testSmtpSettings()">发送测试邮件</button>
+                <button type="submit" class="btn btn-sm btn-primary">保存配置</button>
+              </div>
+            </div>
+          </form>
         </div>
       </div>
     </section>
@@ -534,7 +621,7 @@
 
           <div style="font-size:13px;font-weight:600;margin:14px 0 10px;">后台运行进程</div>
           <div id="detailProcError" style="font-size:12px;color:#f87171;margin-bottom:8px;"></div>
-          <div class="table-wrap">
+          <div class="table-wrap" style="margin-bottom:18px;">
             <table>
               <thead>
                 <tr>
@@ -551,6 +638,23 @@
                 </tr>
               </thead>
               <tbody id="detailProcessesBody"></tbody>
+            </table>
+          </div>
+
+          <div style="font-size:13px;font-weight:600;margin:14px 0 10px;">资源历史任务</div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>任务</th>
+                  <th>提交人</th>
+                  <th>状态</th>
+                  <th>运行时长</th>
+                  <th>算力消耗</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="detailHistoryBody"></tbody>
             </table>
           </div>
         </div>
@@ -1006,30 +1110,35 @@
     </div>
   </div>
 
-  <!-- Modal: Create User (Admin) -->
+  <!-- Modal: Create / Edit User (Admin) -->
   <div class="modal-backdrop" id="userModal">
     <div class="modal">
       <div class="modal-header">
-        <div class="modal-title">新增用户</div>
+        <div class="modal-title" id="userModalTitle">新增用户</div>
         <div class="action-row">
-          <button type="submit" form="userForm" class="btn btn-sm btn-primary">创建</button>
+          <button type="submit" form="userForm" class="btn btn-sm btn-primary">保存</button>
           <button class="modal-close" onclick="closeModal('userModal')" title="关闭">&times;</button>
         </div>
       </div>
       <form id="userForm" onsubmit="submitCreateUser(event)">
         <div class="modal-body">
+          <input type="hidden" id="editUserId" />
           <div class="form-grid">
-            <div class="form-group">
-              <label>用户名 *（字母/数字/下划线）</label>
+            <div class="form-group" id="newUserNameGroup">
+              <label>用户名 *</label>
               <input type="text" id="newUserName" required placeholder="例如 bob" />
             </div>
             <div class="form-group">
               <label>显示名称</label>
               <input type="text" id="newUserDisplay" placeholder="例如 Bob" />
             </div>
+            <div class="form-group full">
+              <label>邮箱（用于 24h 到期邮件提醒）</label>
+              <input type="text" id="newUserEmail" placeholder="例如 bob@example.com" />
+            </div>
             <div class="form-group">
-              <label>初始密码 *（至少 4 位）</label>
-              <input type="password" id="newUserPass" required minlength="4" />
+              <label>密码 <span id="newUserPwHint">*</span></label>
+              <input type="password" id="newUserPass" required minlength="4" placeholder="至少 4 位" />
             </div>
             <div class="form-group">
               <label>角色</label>
@@ -1038,6 +1147,44 @@
                 <option value="admin">管理员 (admin)</option>
               </select>
             </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Create / Edit Resource Group -->
+  <div class="modal-backdrop" id="resourceGroupModal">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title" id="rgModalTitle">新建资源组</div>
+        <div class="action-row">
+          <button type="submit" form="resourceGroupForm" class="btn btn-sm btn-primary">保存</button>
+          <button class="modal-close" onclick="closeModal('resourceGroupModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <form id="resourceGroupForm" onsubmit="submitResourceGroupForm(event)">
+        <div class="modal-body">
+          <input type="hidden" id="rgId" />
+          <div class="form-group">
+            <label>资源组名称 *</label>
+            <input type="text" id="rgName" required placeholder="例如 LLM 研发组" />
+          </div>
+          <div class="form-group">
+            <label>说明</label>
+            <input type="text" id="rgDesc" placeholder="可选备注" />
+          </div>
+          <div class="form-group">
+            <label>成员用户</label>
+            <div class="check-grid" id="rgMembersGrid"></div>
+          </div>
+          <div class="form-group">
+            <label>分配客机节点（一个算力可分配给多个资源组）</label>
+            <div class="check-grid" id="rgServersGrid"></div>
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>分配 Google Colab 账号</label>
+            <div class="check-grid" id="rgColabGrid"></div>
           </div>
         </div>
       </form>
@@ -1103,6 +1250,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261214e"></script>
+  <script src="static/app.js?v=20261215a"></script>
 </body>
 </html>

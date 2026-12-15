@@ -17,15 +17,52 @@ logger = logging.getLogger("clusterpilot.ws")
 
 def build_cluster_snapshot() -> Dict[str, Any]:
     servers = db.list_servers()
+    groups = db.list_resource_groups()
+    srv_groups: Dict[int, List[int]] = {}
+    for g in groups:
+        gid = int(g["id"])
+        for sid in g.get("server_ids") or []:
+            srv_groups.setdefault(int(sid), []).append(gid)
+
+    tasks = db.list_tasks()
+    now = time.time()
+
+    active_by_srv: Dict[int, List[Dict[str, Any]]] = {}
+    queued_manual_by_srv: Dict[int, List[Dict[str, Any]]] = {}
+    queued_auto: List[Dict[str, Any]] = []
+    for t in tasks:
+        if t["status"] in ("uploading", "running", "paused") and t.get("assigned_server_id"):
+            est_s = int(t.get("estimated_duration_minutes") or 0) * 60
+            eta_rem = None
+            if est_s > 0 and t.get("started_at"):
+                eta_rem = int(float(t["started_at"]) + est_s - now)
+            active_by_srv.setdefault(int(t["assigned_server_id"]), []).append({
+                "id": t["id"],
+                "name": t["name"],
+                "status": t["status"],
+                "created_by_username": t.get("created_by_username") or "-",
+                "started_at": t.get("started_at"),
+                "estimated_duration_minutes": int(t.get("estimated_duration_minutes") or 0),
+                "eta_remaining_seconds": eta_rem,
+            })
+        elif t["status"] == "queued":
+            if t.get("assign_mode") == "manual" and t.get("server_id"):
+                queued_manual_by_srv.setdefault(int(t["server_id"]), []).append(t)
+            elif t.get("assign_mode") == "auto":
+                queued_auto.append(t)
+
     servers_by_id: Dict[int, Dict[str, Any]] = {}
     for s in servers:
         sid = int(s["id"])
         s["active_tasks"] = db.count_active_tasks_on_server(sid)
         s["allocated_gpus"] = db.get_allocated_gpus_on_server(sid)
+        s["group_ids"] = srv_groups.get(sid, [])
+        s["occupying_tasks"] = active_by_srv.get(sid, [])
+        q_list = queued_manual_by_srv.get(sid, []) + (queued_auto if s.get("provider") != "colab" else [])
+        s["queued_count"] = len(q_list)
+        s["queued_total_est_minutes"] = sum(int(q.get("estimated_duration_minutes") or 0) for q in q_list)
         servers_by_id[sid] = s
 
-    tasks = db.list_tasks()
-    now = time.time()
     for t in tasks:
         srv = servers_by_id.get(t["assigned_server_id"]) or servers_by_id.get(t["server_id"])
         t["server_name"] = srv["name"] if srv else ""
@@ -44,6 +81,7 @@ def build_cluster_snapshot() -> Dict[str, Any]:
         "summary": _cluster_summary_data(),
         "servers": servers,
         "tasks": tasks,
+        "resource_groups": groups,
     }
 
 
@@ -150,6 +188,7 @@ def build_server_detail_snapshot(server_id: int) -> Optional[Dict[str, Any]]:
         "history": history,
         "processes": processes,
         "proc_error": proc_error,
+        "task_history": db.list_server_task_history(server_id, limit=60),
     }
 
 

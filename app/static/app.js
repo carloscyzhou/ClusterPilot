@@ -195,8 +195,8 @@ function releaseBadgeHtml(srv) {
   if (!srv.release_at) return `<span class="badge badge-stopped">无期限</span>`;
   if (srv.is_expired) return `<span class="badge badge-failed">已到期</span>`;
   const rem = srv.remaining_seconds || 0;
-  const cls = rem < 7200 ? "badge-paused" : "badge-cyan";
-  return `<span class="badge ${cls}" title="释放时间: ${esc(fmtTime(srv.release_at))}">剩 ${esc(fmtDuration(rem))}</span>`;
+  const cls = srv.is_expiring_soon || rem <= 86400 ? "badge-expiring" : "badge-cyan";
+  return `<span class="badge ${cls}" data-tip="释放时间: ${esc(fmtTime(srv.release_at))}">剩 ${esc(fmtDuration(rem))}</span>`;
 }
 
 let _pendingMutations = 0;
@@ -1541,6 +1541,16 @@ function setTaskServerFilter(serverId) {
 }
 
 function syncTaskServerFilterOptions() {
+  const userSel = document.getElementById("taskUserFilter");
+  if (userSel) {
+    const isAdmin = !!(state.user && state.user.role === "admin");
+    userSel.style.display = isAdmin ? "inline-block" : "none";
+    if (isAdmin) {
+      const curU = state.taskUserFilter || "";
+      const names = Array.from(new Set((state.tasks || []).map((t) => t.created_by_username).filter(Boolean))).sort();
+      userSel.innerHTML = `<option value="">全部用户</option>` + names.map((n) => `<option value="${esc(n)}" ${curU === n ? "selected" : ""}>${esc(n)}</option>`).join("");
+    }
+  }
   const sel = document.getElementById("taskServerFilter");
   if (!sel) return;
   const cur = state.taskServerFilter || "";
@@ -1568,8 +1578,18 @@ function openServerHistoryTasks(serverId) {
   renderTasks();
 }
 
+function setTaskUserFilter(val) {
+  state.taskUserFilter = val || "";
+  state.taskVisibleLimit = 30;
+  renderTasks();
+}
+
 function getFilteredTasks() {
+  const isAdmin = !!(state.user && state.user.role === "admin");
+  const curUser = state.user ? state.user.username : "";
   return (state.tasks || []).filter((t) => {
+    if (!isAdmin && curUser && t.created_by_username !== curUser) return false;
+    if (isAdmin && state.taskUserFilter && t.created_by_username !== state.taskUserFilter) return false;
     if (state.taskFilter && t.status !== state.taskFilter) return false;
     if (state.taskServerFilter) {
       const sid = String(t.assigned_server_id || t.server_id || "");
@@ -1886,6 +1906,34 @@ function renderServerDetail() {
       })
       .join("");
   }
+
+  const hBody = document.getElementById("detailHistoryBody");
+  if (hBody) {
+    const hist = d.task_history || [];
+    if (!hist.length) {
+      hBody.innerHTML = `<tr><td colspan="6" class="empty-state" style="padding:14px;">暂无历史任务记录</td></tr>`;
+    } else {
+      hBody.innerHTML = hist
+        .map((t) => {
+          const dur = t.started_at && t.finished_at && t.finished_at >= t.started_at
+            ? fmtCompactDuration(t.finished_at - t.started_at)
+            : t.started_at && t.status === "running"
+            ? fmtCompactDuration(Math.max(0, Date.now() / 1000 - t.started_at))
+            : "-";
+          const cuTxt = Number(t.consumed_cu || 0) > 0 ? `${Number(t.consumed_cu).toFixed(2)} CU` : "-";
+          return `
+          <tr>
+            <td><strong>#${t.id} ${esc(t.name)}</strong></td>
+            <td>${esc(t.created_by_username || "-")}</td>
+            <td>${badgeHtml(t.status)}</td>
+            <td class="mono">${esc(dur)}</td>
+            <td class="mono">${esc(cuTxt)}</td>
+            <td><button type="button" class="btn btn-xs" onclick="openTaskLogs(${t.id})">输出</button></td>
+          </tr>`;
+        })
+        .join("");
+    }
+  }
 }
 
 async function killRemoteProcess(serverId, pid, force) {
@@ -2109,6 +2157,35 @@ document.getElementById("auditScrollBox").addEventListener("scroll", (e) => {
 });
 
 /* ---------------- Users (Admin) ---------------- */
+function openUserModal(userId = null) {
+  document.getElementById("userForm").reset();
+  document.getElementById("editUserId").value = userId || "";
+  const nameGrp = document.getElementById("newUserNameGroup");
+  const nameInp = document.getElementById("newUserName");
+  const pwInp = document.getElementById("newUserPass");
+  const pwHint = document.getElementById("newUserPwHint");
+  if (userId) {
+    const u = (state.users || []).find((x) => x.id === userId);
+    if (!u) return;
+    document.getElementById("userModalTitle").textContent = `编辑用户 - ${u.username}`;
+    nameInp.value = u.username;
+    nameInp.disabled = true;
+    nameInp.required = false;
+    document.getElementById("newUserDisplay").value = u.display_name || "";
+    document.getElementById("newUserEmail").value = u.email || "";
+    document.getElementById("newUserRole").value = u.role || "member";
+    pwInp.required = false;
+    pwHint.textContent = "(留空不修改)";
+  } else {
+    document.getElementById("userModalTitle").textContent = "新增用户";
+    nameInp.disabled = false;
+    nameInp.required = true;
+    pwInp.required = true;
+    pwHint.textContent = "*";
+  }
+  openModal("userModal");
+}
+
 async function loadUsers() {
   try {
     state.users = await api("/api/users");
@@ -2120,20 +2197,23 @@ async function loadUsers() {
       <tr>
         <td><strong>#${u.id} ${esc(u.username)}</strong>${isSelf ? ` <span class="badge badge-cyan" style="min-width:44px;margin-left:4px;">当前</span>` : ""}</td>
         <td>${esc(u.display_name)}</td>
+        <td class="mono" style="font-size:12px;color:var(--text-muted);">${esc(u.email || "-")}</td>
         <td><span class="badge ${u.role === "admin" ? "badge-purple" : "badge-cyan"}">${esc(u.role)}</span></td>
         <td>${u.is_active ? `<span class="badge badge-online">正常</span>` : `<span class="badge badge-offline">已禁用</span>`}</td>
         <td class="mono">${esc(fmtTime(u.last_login_at))}</td>
         <td>
           <div class="action-row">
+            <button class="btn btn-xs btn-uniform" onclick="openUserModal(${u.id})">编辑</button>
             ${isSelf ? "" : `<button class="btn btn-xs btn-uniform" onclick="toggleUserActive(${u.id}, ${!u.is_active})">${u.is_active ? "禁用" : "启用"}</button>`}
             ${isSelf ? "" : `<button class="btn btn-xs btn-uniform" onclick="toggleUserRole(${u.id}, '${u.role === "admin" ? "member" : "admin"}')">${u.role === "admin" ? "设为成员" : "设为管理员"}</button>`}
-            <button class="btn btn-xs btn-uniform btn-warning" onclick="resetUserPassword(${u.id}, '${esc(u.username)}')">重置密码</button>
             ${isSelf ? "" : `<button class="btn btn-xs btn-uniform btn-danger" onclick="deleteUser(${u.id}, '${esc(u.username)}')">删除</button>`}
           </div>
         </td>
       </tr>`;
       })
       .join("");
+    loadResourceGroups();
+    loadSmtpSettings();
   } catch (err) {
     toast(`加载用户失败: ${err.message}`, "error");
   }
@@ -2141,23 +2221,213 @@ async function loadUsers() {
 
 async function submitCreateUser(e) {
   e.preventDefault();
+  const editId = document.getElementById("editUserId").value;
   try {
-    await api("/api/users", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        username: document.getElementById("newUserName").value.trim(),
+    if (editId) {
+      const payload = {
         display_name: document.getElementById("newUserDisplay").value.trim(),
-        password: document.getElementById("newUserPass").value,
+        email: document.getElementById("newUserEmail").value.trim(),
         role: document.getElementById("newUserRole").value,
-      }),
-    });
+      };
+      const pw = document.getElementById("newUserPass").value;
+      if (pw) payload.password = pw;
+      await api(`/api/users/${editId}/update`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast("用户信息已更新", "success");
+    } else {
+      await api("/api/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: document.getElementById("newUserName").value.trim(),
+          display_name: document.getElementById("newUserDisplay").value.trim(),
+          email: document.getElementById("newUserEmail").value.trim(),
+          password: document.getElementById("newUserPass").value,
+          role: document.getElementById("newUserRole").value,
+        }),
+      });
+      toast("用户创建成功", "success");
+    }
     document.getElementById("userForm").reset();
     closeModal("userModal");
-    toast("用户创建成功", "success");
     await loadUsers();
   } catch (err) {
-    toast(`创建失败: ${err.message}`, "error");
+    toast(`保存失败: ${err.message}`, "error");
+  }
+}
+
+/* ---------------- Resource Groups & SMTP Settings (Admin) ---------------- */
+async function loadResourceGroups() {
+  try {
+    const res = await api("/api/resource-groups");
+    state.resourceGroups = res.groups || [];
+    renderResourceGroupsTable();
+    syncDashboardScopeOptions();
+  } catch {}
+}
+
+function renderResourceGroupsTable() {
+  const tbody = document.getElementById("resourceGroupsTableBody");
+  const sum = document.getElementById("resourceGroupsSummary");
+  const groups = state.resourceGroups || [];
+  if (sum) sum.textContent = `${groups.length} 个资源组`;
+  if (!tbody) return;
+  if (!groups.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">暂无资源组，点击右上角「+ 新建资源组」创建</td></tr>`;
+    return;
+  }
+  const srvMap = Object.fromEntries((state.servers || []).map((s) => [s.id, s.name]));
+  const colabMap = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a.email]));
+  tbody.innerHTML = groups
+    .map((g) => {
+      const mTxt = (g.members || []).map((m) => m.username).join(", ") || "-";
+      const sTxt = (g.server_ids || []).map((id) => srvMap[id] || `#${id}`).join(", ") || "-";
+      const cTxt = (g.colab_account_ids || []).map((id) => colabMap[id] || `#${id}`).join(", ") || "-";
+      return `
+      <tr>
+        <td><strong>${esc(g.name)}</strong>${g.description ? `<div style="font-size:11px;color:var(--text-muted);">${esc(g.description)}</div>` : ""}</td>
+        <td><span class="truncate" data-full="${esc(mTxt)}">${esc(mTxt)}</span></td>
+        <td><span class="truncate" data-full="${esc(sTxt)}">${esc(sTxt)}</span></td>
+        <td><span class="truncate" data-full="${esc(cTxt)}">${esc(cTxt)}</span></td>
+        <td>
+          <div class="action-row">
+            <button type="button" class="btn btn-xs" onclick="openResourceGroupModal(${g.id})">编辑</button>
+            <button type="button" class="btn btn-xs btn-danger" onclick="deleteResourceGroup(${g.id}, '${esc(g.name)}')">删除</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
+async function openResourceGroupModal(groupId = null) {
+  if (!state.users) state.users = await api("/api/users").catch(() => []);
+  if (!state.colabAccounts) await loadColabAccounts();
+  document.getElementById("resourceGroupForm").reset();
+  document.getElementById("rgId").value = groupId || "";
+  const g = groupId ? (state.resourceGroups || []).find((x) => x.id === groupId) : null;
+  document.getElementById("rgModalTitle").textContent = g ? `编辑资源组 - ${g.name}` : "新建资源组";
+  document.getElementById("rgName").value = g ? g.name : "";
+  document.getElementById("rgDesc").value = g ? g.description || "" : "";
+
+  const mSet = new Set((g && g.member_ids) || []);
+  const sSet = new Set((g && g.server_ids) || []);
+  const cSet = new Set((g && g.colab_account_ids) || []);
+
+  document.getElementById("rgMembersGrid").innerHTML = (state.users || [])
+    .map((u) => `<label class="check-item"><input type="checkbox" name="rg_member" value="${u.id}" ${mSet.has(u.id) ? "checked" : ""} /><span>${esc(u.username)}</span></label>`)
+    .join("") || `<span style="color:var(--text-muted);font-size:12px;">暂无用户</span>`;
+
+  document.getElementById("rgServersGrid").innerHTML = (state.servers || [])
+    .filter((s) => (s.provider || "ssh") !== "colab")
+    .map((s) => `<label class="check-item"><input type="checkbox" name="rg_server" value="${s.id}" ${sSet.has(s.id) ? "checked" : ""} /><span>${esc(s.name)}</span></label>`)
+    .join("") || `<span style="color:var(--text-muted);font-size:12px;">暂无客机</span>`;
+
+  document.getElementById("rgColabGrid").innerHTML = (state.colabAccounts || [])
+    .map((a) => `<label class="check-item"><input type="checkbox" name="rg_colab" value="${a.id}" ${cSet.has(a.id) ? "checked" : ""} /><span>${esc(a.email)}</span></label>`)
+    .join("") || `<span style="color:var(--text-muted);font-size:12px;">暂无 Colab 账号</span>`;
+
+  openModal("resourceGroupModal");
+}
+
+async function submitResourceGroupForm(e) {
+  e.preventDefault();
+  const gid = document.getElementById("rgId").value;
+  const payload = {
+    name: document.getElementById("rgName").value.trim(),
+    description: document.getElementById("rgDesc").value.trim(),
+    member_ids: Array.from(document.querySelectorAll("input[name='rg_member']:checked")).map((i) => Number(i.value)),
+    server_ids: Array.from(document.querySelectorAll("input[name='rg_server']:checked")).map((i) => Number(i.value)),
+    colab_account_ids: Array.from(document.querySelectorAll("input[name='rg_colab']:checked")).map((i) => Number(i.value)),
+  };
+  try {
+    if (gid) {
+      await api(`/api/resource-groups/${gid}/update`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast("资源组已更新", "success");
+    } else {
+      await api("/api/resource-groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast("资源组已创建", "success");
+    }
+    closeModal("resourceGroupModal");
+    await loadResourceGroups();
+  } catch (err) {
+    toast(`保存失败: ${err.message}`, "error");
+  }
+}
+
+async function deleteResourceGroup(gid, name) {
+  const ok = await confirmAction(`确定删除资源组「${name}」吗？`, "删除资源组", "删除");
+  if (!ok) return;
+  try {
+    await api(`/api/resource-groups/${gid}/delete`, { method: "POST" });
+    toast("资源组已删除", "success");
+    await loadResourceGroups();
+  } catch (err) {
+    toast(`删除失败: ${err.message}`, "error");
+  }
+}
+
+async function loadSmtpSettings() {
+  try {
+    const res = await api("/api/settings/smtp");
+    const c = res.smtp || {};
+    document.getElementById("smtpHost").value = c.host || "";
+    document.getElementById("smtpPort").value = c.port || 465;
+    document.getElementById("smtpUser").value = c.username || "";
+    document.getElementById("smtpPass").value = "";
+    document.getElementById("smtpFrom").value = c.from_email || "";
+    document.getElementById("smtpEnabled").checked = !!c.enabled;
+    document.getElementById("smtpSsl").checked = c.use_ssl !== false;
+    document.getElementById("smtpTls").checked = !!c.use_tls;
+    const sum = document.getElementById("smtpStatusSummary");
+    if (sum) sum.textContent = c.enabled && c.host ? `已启用 · ${c.host}` : "未启用";
+  } catch {}
+}
+
+async function saveSmtpSettings(e) {
+  e.preventDefault();
+  const payload = {
+    enabled: document.getElementById("smtpEnabled").checked,
+    host: document.getElementById("smtpHost").value.trim(),
+    port: Number(document.getElementById("smtpPort").value || 465),
+    username: document.getElementById("smtpUser").value.trim(),
+    from_email: document.getElementById("smtpFrom").value.trim(),
+    use_ssl: document.getElementById("smtpSsl").checked,
+    use_tls: document.getElementById("smtpTls").checked,
+  };
+  const pw = document.getElementById("smtpPass").value;
+  if (pw) payload.password = pw;
+  try {
+    await api("/api/settings/smtp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    toast("SMTP 邮件配置已保存", "success");
+    await loadSmtpSettings();
+  } catch (err) {
+    toast(`保存失败: ${err.message}`, "error");
+  }
+}
+
+async function testSmtpSettings() {
+  try {
+    toast("正在发送测试邮件...");
+    const res = await api("/api/settings/smtp/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    toast(res.message || "测试邮件已发送", "success");
+  } catch (err) {
+    toast(`发送失败: ${err.message}`, "error");
   }
 }
 
@@ -2273,6 +2543,23 @@ async function viewBootstrapLogs(serverId, name, ev) {
   }, 3000);
 }
 
+function setDashboardScopeFilter(val) {
+  state.dashboardScopeFilter = val || "all";
+  renderDashboard();
+}
+
+function syncDashboardScopeOptions() {
+  const sel = document.getElementById("dashboardScopeFilter");
+  if (!sel) return;
+  const cur = state.dashboardScopeFilter || "all";
+  const groups = state.resourceGroups || [];
+  sel.innerHTML =
+    `<option value="all">全部可见资源</option>` +
+    `<option value="mine">仅我的资源</option>` +
+    groups.map((g) => `<option value="group:${g.id}">资源组: ${esc(g.name)}</option>`).join("");
+  sel.value = cur;
+}
+
 function setDashboardProviderFilter(mode) {
   state.dashboardProviderFilter = mode || "all";
   document.querySelectorAll("#dashboardProviderFilter .chip").forEach((b) => {
@@ -2316,6 +2603,8 @@ function renderDashboard() {
   const colabInsts = Number(s.colab_active_assignments || 0);
   const colabBarPct = colabAccCnt > 0 ? Math.min(100, Math.round((colabCu / Math.max(100, colabAccCnt * 500)) * 100)) : 0;
 
+  const expSoon = Number(s.servers_expiring_soon || 0);
+
   document.getElementById("kpiGrid").innerHTML = `
     <div class="kpi-card" style="--kpi-accent:#34d399;">
       <div class="kpi-top">
@@ -2329,7 +2618,7 @@ function renderDashboard() {
       <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${onlinePct}%;"></div></div>
       <div class="kpi-foot">
         <span>在线 ${s.servers_online} · 离线 ${s.servers_offline}</span>
-        <span>到期 ${s.servers_expired || 0}</span>
+        <span style="${expSoon > 0 ? "color:#fbbf24;font-weight:600;" : ""}">即将到期 ${expSoon} 台</span>
       </div>
     </div>
 
@@ -2374,7 +2663,6 @@ function renderDashboard() {
         <span class="kpi-value mono">${colabCu.toFixed(1)}</span>
         <span class="kpi-unit">CU 剩余</span>
       </div>
-      <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${colabBarPct}%;"></div></div>
       <div class="kpi-foot">
         <span>${colabAccCnt} 个账号</span>
         <span>活跃实例 ${colabInsts} 台</span>
@@ -2455,9 +2743,16 @@ function renderDashboard() {
 
   const grid = document.getElementById("dashboardServers");
   const provFilter = state.dashboardProviderFilter || "all";
+  const scopeFilter = state.dashboardScopeFilter || "all";
+  const curUid = state.user ? Number(state.user.id) : 0;
   const visibleServers = state.servers.filter((srv) => {
-    if (provFilter === "ssh") return (srv.provider || "ssh") !== "colab";
-    if (provFilter === "colab") return srv.provider === "colab";
+    if (provFilter === "ssh" && (srv.provider || "ssh") === "colab") return false;
+    if (provFilter === "colab" && srv.provider !== "colab") return false;
+    if (scopeFilter === "mine" && Number(srv.owner_user_id || 0) !== curUid) return false;
+    if (scopeFilter.startsWith("group:")) {
+      const gid = Number(scopeFilter.slice(6));
+      if (!(srv.group_ids || []).includes(gid)) return false;
+    }
     return true;
   });
   if (!visibleServers.length) {
@@ -2768,9 +3063,7 @@ function renderServersTable() {
       const m = s.last_metrics || {};
       const gpus = m.gpus || [];
       const gpuText = !isOnline ? "-" : formatGpuModelSummary(gpus);
-      const releaseCell = s.release_at
-        ? `<span class="mono ${s.is_expired ? "badge badge-failed" : ""}">${esc(fmtDateTimeShort(s.release_at))}</span>`
-        : `<span style="color:var(--text-muted);">无期限</span>`;
+      const releaseCell = releaseBadgeHtml(s);
       return `
       <tr draggable="true" data-server-id="${s.id}">
         <td>
@@ -3638,7 +3931,7 @@ async function submitServerForm(e) {
         toast("客机添加成功，正在探测状态...", "success");
       }
       closeModal("serverModal");
-      fetchStateViaHttp();
+      await fetchStateViaHttp();
     } catch (err) {
       toast(`保存失败: ${err.message}`, "error");
     }

@@ -228,6 +228,28 @@ def init_db() -> None:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS resource_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                created_by_user_id INTEGER,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS resource_group_members (
+                group_id INTEGER NOT NULL REFERENCES resource_groups(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                PRIMARY KEY (group_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS resource_group_resources (
+                group_id INTEGER NOT NULL REFERENCES resource_groups(id) ON DELETE CASCADE,
+                resource_type TEXT NOT NULL,
+                resource_id INTEGER NOT NULL,
+                PRIMARY KEY (group_id, resource_type, resource_id)
+            );
             """
         )
 
@@ -261,7 +283,15 @@ def init_db() -> None:
         _ensure_column(conn, "tasks", "colab_account_id", "INTEGER")
         _ensure_column(conn, "tasks", "colab_accelerator", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "tasks", "colab_high_mem", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "users", "email", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "owner_user_id", "INTEGER")
+        _ensure_column(conn, "servers", "owner_username", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "servers", "expiry_notified_release_at", "REAL")
+        _ensure_column(conn, "colab_accounts", "owner_user_id", "INTEGER")
+        _ensure_column(conn, "colab_accounts", "owner_username", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "tasks", "colab_auto_stop_minutes", "INTEGER NOT NULL DEFAULT 15")
+        _ensure_column(conn, "tasks", "queue_order", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "tasks", "consumed_cu", "REAL NOT NULL DEFAULT 0")
 
         # Recover any servers left in 'checking' state across server restarts
         conn.execute("UPDATE servers SET env_status = 'pending' WHERE env_status = 'checking'")
@@ -290,10 +320,12 @@ def _loads(raw: Optional[str], default: Any) -> Any:
 
 
 def _user_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "username": row["username"],
         "display_name": row["display_name"] or row["username"],
+        "email": row["email"] if "email" in keys else "",
         "role": row["role"],
         "is_active": bool(row["is_active"]),
         "created_at": row["created_at"],
@@ -311,10 +343,12 @@ def _server_row_to_dict(
     now = _now()
     remaining_seconds: Optional[int] = None
     is_expired = False
+    is_expiring_soon = False
     if release_at is not None:
         rem = int(float(release_at) - now)
         remaining_seconds = max(0, rem)
         is_expired = rem <= 0
+        is_expiring_soon = 0 < rem <= 86400
 
     keys = row.keys()
     proxy_id = row["proxy_id"] if "proxy_id" in keys else None
@@ -344,6 +378,10 @@ def _server_row_to_dict(
         "release_buffer_minutes": row["release_buffer_minutes"],
         "remaining_seconds": remaining_seconds,
         "is_expired": is_expired,
+        "is_expiring_soon": is_expiring_soon,
+        "expiry_notified_release_at": row["expiry_notified_release_at"] if "expiry_notified_release_at" in keys else None,
+        "owner_user_id": row["owner_user_id"] if "owner_user_id" in keys else None,
+        "owner_username": row["owner_username"] if "owner_username" in keys else "",
         "tags": _loads(row["tags_json"], []),
         "notes": row["notes"],
         "status": row["status"],
@@ -369,6 +407,8 @@ def _server_row_to_dict(
         "colab_runtime_url": row["colab_runtime_url"] if "colab_runtime_url" in keys else "",
         "colab_token_expires_at": row["colab_token_expires_at"] if "colab_token_expires_at" in keys else None,
         "colab_auto_stop_minutes": row["colab_auto_stop_minutes"] if "colab_auto_stop_minutes" in keys else 15,
+        "queue_order": row["queue_order"] if "queue_order" in keys else 0,
+        "consumed_cu": float(row["consumed_cu"] or 0.0) if "consumed_cu" in keys else 0.0,
         "sort_order": row["sort_order"] if "sort_order" in keys else 0,
         "proxy_id": proxy_id,
         "proxy_name": proxy_name,
@@ -401,6 +441,8 @@ def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "colab_accelerator": row["colab_accelerator"] if "colab_accelerator" in keys else "",
         "colab_high_mem": bool(row["colab_high_mem"]) if "colab_high_mem" in keys else False,
         "colab_auto_stop_minutes": row["colab_auto_stop_minutes"] if "colab_auto_stop_minutes" in keys else 15,
+        "queue_order": row["queue_order"] if "queue_order" in keys else 0,
+        "consumed_cu": float(row["consumed_cu"] or 0.0) if "consumed_cu" in keys else 0.0,
         "gpu_count": row["gpu_count"],
         "min_gpu_mem_mb": row["min_gpu_mem_mb"],
         "gpu_indices": row["gpu_indices"],
@@ -430,15 +472,15 @@ def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
 
 # ---------------- Users & Sessions ----------------
 
-def create_user(username: str, password: str, display_name: str = "", role: str = "member") -> Dict[str, Any]:
+def create_user(username: str, password: str, display_name: str = "", role: str = "member", email: str = "") -> Dict[str, Any]:
     now = _now()
     with db_session() as conn:
         cur = conn.execute(
             """
-            INSERT INTO users (username, display_name, password_hash, role, is_active, created_at)
-            VALUES (?, ?, ?, ?, 1, ?)
+            INSERT INTO users (username, display_name, email, password_hash, role, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
             """,
-            (username, display_name or username, hash_password(password), role, now),
+            (username, display_name or username, (email or "").strip(), hash_password(password), role, now),
         )
         row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
         return _user_row_to_dict(row)
@@ -477,6 +519,9 @@ def update_user(user_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any
     if "display_name" in updates and updates["display_name"] is not None:
         fields.append("display_name = ?")
         values.append(updates["display_name"])
+    if "email" in updates and updates["email"] is not None:
+        fields.append("email = ?")
+        values.append(str(updates["email"]).strip())
     if "role" in updates and updates["role"] is not None:
         fields.append("role = ?")
         values.append(updates["role"])
@@ -866,6 +911,8 @@ def _colab_account_row_to_dict(
         "last_synced_at": row["last_synced_at"],
         "last_error": row["last_error"] or "",
         "token_expires_at": float(row["token_expires_at"] or 0.0),
+        "owner_user_id": row["owner_user_id"] if "owner_user_id" in row.keys() else None,
+        "owner_username": row["owner_username"] if "owner_username" in row.keys() else "",
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -920,10 +967,21 @@ def upsert_colab_account(data: Dict[str, Any]) -> Dict[str, Any]:
                 """
                 INSERT INTO colab_accounts (
                     email, display_name, access_token_enc, refresh_token_enc,
-                    token_expires_at, proxy_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    token_expires_at, proxy_id, owner_user_id, owner_username, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (email, display_name, at_enc, rt_enc, exp, proxy_id, now, now),
+                (
+                    email,
+                    display_name,
+                    at_enc,
+                    rt_enc,
+                    exp,
+                    proxy_id,
+                    data.get("owner_user_id"),
+                    str(data.get("owner_username") or ""),
+                    now,
+                    now,
+                ),
             )
             aid = cur.lastrowid
         pmap = _proxies_map_conn(conn)
@@ -1001,8 +1059,9 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
                 provider, colab_account_id, colab_endpoint, colab_accelerator,
                 colab_high_mem, colab_runtime_url, colab_runtime_token_enc,
                 colab_token_expires_at, colab_auto_stop_minutes,
+                owner_user_id, owner_username,
                 idle_since, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["name"],
@@ -1032,7 +1091,9 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
                 (data.get("colab_runtime_url") or "").strip(),
                 encrypt_secret(colab_rt_tok) if colab_rt_tok else "",
                 data.get("colab_token_expires_at"),
-                int(data.get("colab_auto_stop_minutes", 15)),
+                int(data.get("colab_auto_stop_minutes", 2)),
+                data.get("owner_user_id"),
+                str(data.get("owner_username") or ""),
                 now,
                 now,
                 now,
@@ -1102,6 +1163,7 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
         "colab_runtime_url": "colab_runtime_url",
         "colab_token_expires_at": "colab_token_expires_at",
         "colab_auto_stop_minutes": "colab_auto_stop_minutes",
+        "expiry_notified_release_at": "expiry_notified_release_at",
     }
     for k, col in mapping.items():
         if k in updates:
@@ -1414,3 +1476,249 @@ def list_active_tasks_on_server(server_id: int) -> List[Dict[str, Any]]:
             (server_id,),
         ).fetchall()
         return [_task_row_to_dict(r) for r in rows]
+
+
+def list_server_task_history(server_id: int, limit: int = 80) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE assigned_server_id = ? OR (assign_mode = 'manual' AND server_id = ?)
+            ORDER BY COALESCE(started_at, created_at) DESC, id DESC
+            LIMIT ?
+            """,
+            (server_id, server_id, max(1, min(limit, 300))),
+        ).fetchall()
+        return [_task_row_to_dict(r) for r in rows]
+
+
+def reorder_queued_tasks(task_ids: List[int]) -> None:
+    now = _now()
+    with db_session() as conn:
+        for idx, tid in enumerate(task_ids):
+            conn.execute(
+                "UPDATE tasks SET queue_order = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+                (idx + 1, now, int(tid)),
+            )
+
+
+# ---------------- Resource Groups & Access Control ----------------
+
+def list_resource_groups() -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        groups = conn.execute("SELECT * FROM resource_groups ORDER BY id ASC").fetchall()
+        members = conn.execute(
+            """
+            SELECT m.group_id, u.id AS user_id, u.username, u.display_name, u.role
+            FROM resource_group_members m
+            JOIN users u ON u.id = m.user_id
+            ORDER BY u.id ASC
+            """
+        ).fetchall()
+        res_rows = conn.execute(
+            "SELECT group_id, resource_type, resource_id FROM resource_group_resources ORDER BY resource_type, resource_id"
+        ).fetchall()
+
+    mem_by_g: Dict[int, List[Dict[str, Any]]] = {}
+    for m in members:
+        mem_by_g.setdefault(int(m["group_id"]), []).append({
+            "id": m["user_id"],
+            "username": m["username"],
+            "display_name": m["display_name"] or m["username"],
+            "role": m["role"],
+        })
+    srv_by_g: Dict[int, List[int]] = {}
+    colab_by_g: Dict[int, List[int]] = {}
+    for r in res_rows:
+        gid = int(r["group_id"])
+        if r["resource_type"] == "server":
+            srv_by_g.setdefault(gid, []).append(int(r["resource_id"]))
+        elif r["resource_type"] == "colab":
+            colab_by_g.setdefault(gid, []).append(int(r["resource_id"]))
+
+    out = []
+    for g in groups:
+        gid = int(g["id"])
+        m_list = mem_by_g.get(gid, [])
+        out.append({
+            "id": gid,
+            "name": g["name"],
+            "description": g["description"],
+            "member_ids": [m["id"] for m in m_list],
+            "members": m_list,
+            "server_ids": srv_by_g.get(gid, []),
+            "colab_account_ids": colab_by_g.get(gid, []),
+            "created_by_user_id": g["created_by_user_id"],
+            "created_at": g["created_at"],
+            "updated_at": g["updated_at"],
+        })
+    return out
+
+
+def create_resource_group(
+    name: str,
+    description: str = "",
+    member_ids: Optional[List[int]] = None,
+    server_ids: Optional[List[int]] = None,
+    colab_account_ids: Optional[List[int]] = None,
+    created_by_user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    now = _now()
+    with db_session() as conn:
+        cur = conn.execute(
+            "INSERT INTO resource_groups (name, description, created_by_user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (name.strip(), (description or "").strip(), created_by_user_id, now, now),
+        )
+        gid = int(cur.lastrowid)
+        for uid in set(member_ids or []):
+            conn.execute("INSERT OR IGNORE INTO resource_group_members (group_id, user_id) VALUES (?, ?)", (gid, int(uid)))
+        for sid in set(server_ids or []):
+            conn.execute("INSERT OR IGNORE INTO resource_group_resources (group_id, resource_type, resource_id) VALUES (?, 'server', ?)", (gid, int(sid)))
+        for cid in set(colab_account_ids or []):
+            conn.execute("INSERT OR IGNORE INTO resource_group_resources (group_id, resource_type, resource_id) VALUES (?, 'colab', ?)", (gid, int(cid)))
+    return next(g for g in list_resource_groups() if g["id"] == gid)
+
+
+def update_resource_group(group_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    now = _now()
+    with db_session() as conn:
+        existing = conn.execute("SELECT id FROM resource_groups WHERE id = ?", (group_id,)).fetchone()
+        if not existing:
+            return None
+        if "name" in updates and updates["name"]:
+            conn.execute("UPDATE resource_groups SET name = ?, updated_at = ? WHERE id = ?", (updates["name"].strip(), now, group_id))
+        if "description" in updates and updates["description"] is not None:
+            conn.execute("UPDATE resource_groups SET description = ?, updated_at = ? WHERE id = ?", (str(updates["description"]).strip(), now, group_id))
+        if "member_ids" in updates and updates["member_ids"] is not None:
+            conn.execute("DELETE FROM resource_group_members WHERE group_id = ?", (group_id,))
+            for uid in set(updates["member_ids"]):
+                conn.execute("INSERT OR IGNORE INTO resource_group_members (group_id, user_id) VALUES (?, ?)", (group_id, int(uid)))
+        if "server_ids" in updates and updates["server_ids"] is not None:
+            conn.execute("DELETE FROM resource_group_resources WHERE group_id = ? AND resource_type = 'server'", (group_id,))
+            for sid in set(updates["server_ids"]):
+                conn.execute("INSERT OR IGNORE INTO resource_group_resources (group_id, resource_type, resource_id) VALUES (?, 'server', ?)", (group_id, int(sid)))
+        if "colab_account_ids" in updates and updates["colab_account_ids"] is not None:
+            conn.execute("DELETE FROM resource_group_resources WHERE group_id = ? AND resource_type = 'colab'", (group_id,))
+            for cid in set(updates["colab_account_ids"]):
+                conn.execute("INSERT OR IGNORE INTO resource_group_resources (group_id, resource_type, resource_id) VALUES (?, 'colab', ?)", (group_id, int(cid)))
+    return next((g for g in list_resource_groups() if g["id"] == group_id), None)
+
+
+def delete_resource_group(group_id: int) -> bool:
+    with db_session() as conn:
+        cur = conn.execute("DELETE FROM resource_groups WHERE id = ?", (group_id,))
+        return cur.rowcount > 0
+
+
+def set_resource_groups_for_resource(resource_type: str, resource_id: int, group_ids: List[int]) -> None:
+    with db_session() as conn:
+        conn.execute(
+            "DELETE FROM resource_group_resources WHERE resource_type = ? AND resource_id = ?",
+            (resource_type, int(resource_id)),
+        )
+        for gid in set(group_ids):
+            conn.execute(
+                "INSERT OR IGNORE INTO resource_group_resources (group_id, resource_type, resource_id) VALUES (?, ?, ?)",
+                (int(gid), resource_type, int(resource_id)),
+            )
+
+
+def get_user_group_ids(user_id: int) -> List[int]:
+    with db_session() as conn:
+        rows = conn.execute("SELECT group_id FROM resource_group_members WHERE user_id = ?", (int(user_id),)).fetchall()
+        return [int(r["group_id"]) for r in rows]
+
+
+def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
+    """Return None for admin (all visible), or a set of server IDs owned by user or in user's resource groups."""
+    if not user or user.get("role") == "admin":
+        return None
+    uid = int(user["id"])
+    with db_session() as conn:
+        owned = conn.execute("SELECT id FROM servers WHERE owner_user_id = ?", (uid,)).fetchall()
+        grouped = conn.execute(
+            """
+            SELECT DISTINCT r.resource_id AS id
+            FROM resource_group_resources r
+            JOIN resource_group_members m ON m.group_id = r.group_id
+            WHERE m.user_id = ? AND r.resource_type = 'server'
+            """,
+            (uid,),
+        ).fetchall()
+    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped}
+
+
+def get_visible_colab_account_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
+    """Return None for admin (all visible), or a set of colab_account IDs owned by user or in user's resource groups."""
+    if not user or user.get("role") == "admin":
+        return None
+    uid = int(user["id"])
+    with db_session() as conn:
+        owned = conn.execute("SELECT id FROM colab_accounts WHERE owner_user_id = ?", (uid,)).fetchall()
+        grouped = conn.execute(
+            """
+            SELECT DISTINCT r.resource_id AS id
+            FROM resource_group_resources r
+            JOIN resource_group_members m ON m.group_id = r.group_id
+            WHERE m.user_id = ? AND r.resource_type = 'colab'
+            """,
+            (uid,),
+        ).fetchall()
+    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped}
+
+
+def can_manage_server(user: Dict[str, Any], server: Dict[str, Any]) -> bool:
+    if not user or not server:
+        return False
+    if user.get("role") == "admin":
+        return True
+    return server.get("owner_user_id") is not None and int(server["owner_user_id"]) == int(user["id"])
+
+
+def can_manage_colab_account(user: Dict[str, Any], account: Dict[str, Any]) -> bool:
+    if not user or not account:
+        return False
+    if user.get("role") == "admin":
+        return True
+    return account.get("owner_user_id") is not None and int(account["owner_user_id"]) == int(user["id"])
+
+
+# ---------------- SMTP Notification Settings ----------------
+
+def get_smtp_config(include_password: bool = False) -> Dict[str, Any]:
+    raw = get_setting("smtp_config", {}) or {}
+    pw_enc = raw.get("password_enc") or ""
+    cfg: Dict[str, Any] = {
+        "enabled": bool(raw.get("enabled", False)),
+        "host": str(raw.get("host") or ""),
+        "port": int(raw.get("port") or 465),
+        "use_ssl": bool(raw.get("use_ssl", True)),
+        "use_tls": bool(raw.get("use_tls", False)),
+        "username": str(raw.get("username") or ""),
+        "from_email": str(raw.get("from_email") or ""),
+        "has_password": bool(pw_enc),
+    }
+    if include_password:
+        cfg["password"] = decrypt_secret(pw_enc) if pw_enc else ""
+    return cfg
+
+
+def set_smtp_config(data: Dict[str, Any]) -> Dict[str, Any]:
+    existing = get_setting("smtp_config", {}) or {}
+    pw_enc = existing.get("password_enc") or ""
+    if data.get("password"):
+        pw_enc = encrypt_secret(str(data["password"]))
+    elif data.get("clear_password"):
+        pw_enc = ""
+    stored = {
+        "enabled": bool(data.get("enabled", existing.get("enabled", False))),
+        "host": str(data.get("host", existing.get("host", ""))).strip(),
+        "port": int(data.get("port", existing.get("port", 465)) or 465),
+        "use_ssl": bool(data.get("use_ssl", existing.get("use_ssl", True))),
+        "use_tls": bool(data.get("use_tls", existing.get("use_tls", False))),
+        "username": str(data.get("username", existing.get("username", ""))).strip(),
+        "from_email": str(data.get("from_email", existing.get("from_email", ""))).strip(),
+        "password_enc": pw_enc,
+    }
+    set_setting("smtp_config", stored)
+    return get_smtp_config(include_password=False)
