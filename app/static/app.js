@@ -1559,7 +1559,7 @@ function syncTaskServerFilterOptions() {
     const isAdmin = !!(state.user && state.user.role === "admin");
     userWrap.style.display = isAdmin ? "inline-block" : "none";
     if (isAdmin) {
-      if (!state.users && !state._loadingUsers) {
+      if ((!state.users || !state.users.length) && !state._loadingUsers) {
         state._loadingUsers = true;
         api("/api/users").then((u) => { state.users = u || []; syncTaskServerFilterOptions(); syncAuditUserFilter(); }).catch(() => {}).finally(() => { state._loadingUsers = false; });
       }
@@ -2159,7 +2159,7 @@ function renderAuditRowHtml(l) {
 function syncAuditUserFilter() {
   const wrap = document.getElementById("ssAuditUser");
   if (wrap) {
-    if (!state.users && !state._loadingUsers && state.user && state.user.role === "admin") {
+    if ((!state.users || !state.users.length) && !state._loadingUsers && state.user && state.user.role === "admin") {
       state._loadingUsers = true;
       api("/api/users").then((u) => { state.users = u || []; syncAuditUserFilter(); syncTaskServerFilterOptions(); }).catch(() => {}).finally(() => { state._loadingUsers = false; });
     }
@@ -2550,7 +2550,24 @@ function renderResourceGroupsGrid() {
   const isAdmin = !!(state.user && state.user.role === "admin");
   if (addBtn) addBtn.style.display = isAdmin ? "inline-flex" : "none";
   if (!grid) return;
-  const groups = state.resourceGroups || [];
+  const groups = (state.resourceGroups || []).filter((g) => {
+    const q = ((document.getElementById("rgSearchInput") && document.getElementById("rgSearchInput").value) || "").trim().toLowerCase();
+    if (!q) return true;
+    const srvMapTmp = Object.fromEntries((state.servers || []).map((s) => [s.id, s.name]));
+    const colabMapTmp = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a.email]));
+    const hay = [
+      g.name,
+      g.description || "",
+      ...(g.members || []).map((m) => `${m.display_name || ""} ${m.username || ""}`),
+      ...(g.server_ids || []).map((id) => srvMapTmp[id] || ""),
+      ...(g.colab_account_ids || []).map((id) => colabMapTmp[id] || ""),
+    ].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  if ((!state.colabAccounts || !state.colabAccounts.length) && !state._loadingColabs) {
+    state._loadingColabs = true;
+    loadColabAccounts().then(() => renderResourceGroupsGrid()).finally(() => { state._loadingColabs = false; });
+  }
   if (!groups.length) {
     grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;">${isAdmin ? "暂无资源组，点击右上角「+ 新建资源组」创建" : "您暂未被分配到任何资源组"}</div>`;
     return;
@@ -2633,8 +2650,8 @@ function renderResourceGroupsGrid() {
 }
 
 async function openResourceGroupModal(groupId = null) {
-  if (!state.users) state.users = await api("/api/users").catch(() => []);
-  if (!state.colabAccounts) await loadColabAccounts();
+  if (!state.users || !state.users.length) state.users = await api("/api/users").catch(() => []);
+  if (!state.colabAccounts || !state.colabAccounts.length) await loadColabAccounts();
   document.getElementById("resourceGroupForm").reset();
   document.getElementById("rgId").value = groupId || "";
   const g = groupId ? (state.resourceGroups || []).find((x) => x.id === groupId) : null;
@@ -2719,19 +2736,19 @@ async function loadSmtpSettings() {
     document.getElementById("smtpFrom").value = c.from_email || "";
     const fnEl = document.getElementById("smtpFromName");
     if (fnEl) fnEl.value = c.from_name || "ClusterPilot";
-    document.getElementById("smtpEnabled").checked = !!c.enabled;
     document.getElementById("smtpSsl").checked = c.use_ssl !== false;
     document.getElementById("smtpTls").checked = !!c.use_tls;
     const sum = document.getElementById("smtpStatusSummary");
-    if (sum) sum.textContent = c.enabled && c.host ? `已启用 · ${c.host}` : "未启用";
+    if (sum) sum.textContent = c.host ? `已配置 · ${c.host}` : "未配置";
   } catch {}
 }
 
 async function saveSmtpSettings(e) {
   e.preventDefault();
+  const hostVal = document.getElementById("smtpHost").value.trim();
   const payload = {
-    enabled: document.getElementById("smtpEnabled").checked,
-    host: document.getElementById("smtpHost").value.trim(),
+    enabled: !!hostVal,
+    host: hostVal,
     port: Number(document.getElementById("smtpPort").value || 465),
     username: document.getElementById("smtpUser").value.trim(),
     from_email: document.getElementById("smtpFrom").value.trim(),
@@ -2912,7 +2929,24 @@ function filterResourcesByScopes(items, scopes, kind) {
 }
 
 function syncDashboardScopeOptions() {
-  const groups = state.resourceGroups || [];
+  const groups = (state.resourceGroups || []).filter((g) => {
+    const q = ((document.getElementById("rgSearchInput") && document.getElementById("rgSearchInput").value) || "").trim().toLowerCase();
+    if (!q) return true;
+    const srvMapTmp = Object.fromEntries((state.servers || []).map((s) => [s.id, s.name]));
+    const colabMapTmp = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a.email]));
+    const hay = [
+      g.name,
+      g.description || "",
+      ...(g.members || []).map((m) => `${m.display_name || ""} ${m.username || ""}`),
+      ...(g.server_ids || []).map((id) => srvMapTmp[id] || ""),
+      ...(g.colab_account_ids || []).map((id) => colabMapTmp[id] || ""),
+    ].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  if ((!state.colabAccounts || !state.colabAccounts.length) && !state._loadingColabs) {
+    state._loadingColabs = true;
+    loadColabAccounts().then(() => renderResourceGroupsGrid()).finally(() => { state._loadingColabs = false; });
+  }
   const opts = [
     { value: "mine", label: "仅我的资源" },
     ...groups.map((g) => ({ value: `group:${g.id}`, label: `资源组: ${g.name}` })),
@@ -4302,7 +4336,7 @@ async function openServerModal(serverId = null) {
     if (ownerRow) {
       ownerRow.style.display = isAdmin ? "block" : "none";
       if (isAdmin) {
-        if (!state.users) state.users = await api("/api/users").catch(() => []);
+        if (!state.users || !state.users.length) state.users = await api("/api/users").catch(() => []);
         renderSearchSelect("srvOwnerSelect", {
           multiple: false,
           placeholder: "选择创建人...",
@@ -5254,6 +5288,7 @@ function renderColabModalContent() {
         <td class="mono" style="font-size:12px;color:var(--text-muted);">${synced}</td>
         <td onclick="event.stopPropagation()">
           <div class="action-row">
+            <button type="button" class="btn btn-xs" onclick="openColabEditModal(${a.id})">编辑</button>
             <button type="button" class="btn btn-xs" onclick="refreshColabAccount(${a.id})">刷新</button>
             <button type="button" class="btn btn-xs btn-danger" onclick="deleteColabAccount(${a.id}, '${esc(a.email)}')">移除</button>
           </div>
@@ -5406,6 +5441,74 @@ async function boot() {
     connectWebSocket();
   } catch {
     showAuthOverlay();
+  }
+}
+
+async function openColabEditModal(accountId) {
+  const acc = (state.colabAccounts || []).find((a) => a.id === accountId);
+  if (!acc) return;
+  document.getElementById("colabEditId").value = String(acc.id);
+  document.getElementById("colabEditModalTitle").textContent = `编辑 Colab 账号 - ${acc.email}`;
+  if (!state.proxies || !state.proxies.length) await loadProxies();
+  const sel = document.getElementById("colabEditProxyId");
+  if (sel) {
+    sel.innerHTML =
+      `<option value="">直连 Google（不使用代理）</option>` +
+      (state.proxies || []).map((p) => `<option value="${p.id}" ${String(acc.proxy_id || "") === String(p.id) ? "selected" : ""}>${esc(p.name)} (${esc(p.url)})</option>`).join("");
+  }
+  const isAdmin = !!(state.user && state.user.role === "admin");
+  const ownerRow = document.getElementById("colabEditOwnerRow");
+  const groupsRow = document.getElementById("colabEditGroupsRow");
+  if (ownerRow) {
+    ownerRow.style.display = isAdmin ? "block" : "none";
+    if (isAdmin) {
+      if (!state.users || !state.users.length) state.users = await api("/api/users").catch(() => []);
+      renderSearchSelect("colabEditOwnerSelect", {
+        multiple: false,
+        placeholder: "选择创建人...",
+        options: [{ value: "", label: "未分配" }, ...(state.users || []).map((u) => ({ value: String(u.id), label: u.display_name || u.username, sub: u.username }))],
+        value: acc.owner_user_id ? String(acc.owner_user_id) : "",
+      });
+    }
+  }
+  if (groupsRow) {
+    groupsRow.style.display = isAdmin ? "block" : "none";
+    if (isAdmin) {
+      if (!state.resourceGroups || !state.resourceGroups.length) await loadResourceGroups();
+      const assignedGids = (state.resourceGroups || []).filter((g) => (g.colab_account_ids || []).includes(acc.id)).map((g) => String(g.id));
+      renderSearchSelect("colabEditGroupsSelect", {
+        multiple: true,
+        placeholder: "搜索并分配资源组...",
+        options: (state.resourceGroups || []).map((g) => ({ value: String(g.id), label: g.name })),
+        values: assignedGids,
+      });
+    }
+  }
+  openModal("colabEditModal");
+}
+
+async function submitColabEditForm(e) {
+  e.preventDefault();
+  const id = Number(document.getElementById("colabEditId").value);
+  const proxyVal = document.getElementById("colabEditProxyId").value;
+  const payload = { proxy_id: proxyVal ? Number(proxyVal) : null };
+  if (state.user && state.user.role === "admin") {
+    const ov = ssGetValues("colabEditOwnerSelect");
+    payload.owner_user_id = ov ? Number(ov) : null;
+    payload.group_ids = ssGetValues("colabEditGroupsSelect").map(Number).filter(Boolean);
+  }
+  try {
+    await api(`/api/colab/accounts/${id}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    toast("Colab 账号已更新", "success");
+    closeModal("colabEditModal");
+    await loadColabAccounts();
+    await loadResourceGroups();
+  } catch (err) {
+    toast(`保存失败: ${err.message}`, "error");
   }
 }
 

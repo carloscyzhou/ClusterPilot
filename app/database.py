@@ -791,14 +791,13 @@ def get_setting(key: str, default: Any = None) -> Any:
 
 
 def set_setting(key: str, value: Any) -> None:
-    now = time.time()
     with db_session() as conn:
         conn.execute(
             """
-            INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            INSERT INTO settings (key, value_json) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
             """,
-            (key, json.dumps(value, ensure_ascii=False), now),
+            (key, json.dumps(value, ensure_ascii=False)),
         )
 
 
@@ -1701,6 +1700,38 @@ def set_server_groups(server_id: int, group_ids: List[int]) -> None:
                 "INSERT OR IGNORE INTO resource_group_servers (group_id, server_id) VALUES (?, ?)",
                 (int(gid), int(server_id)),
             )
+
+
+def set_colab_account_groups(account_id: int, group_ids: List[int]) -> None:
+    with db_session() as conn:
+        conn.execute("DELETE FROM resource_group_colab_accounts WHERE colab_account_id = ?", (int(account_id),))
+        for gid in set(group_ids or []):
+            conn.execute(
+                "INSERT OR IGNORE INTO resource_group_colab_accounts (group_id, colab_account_id) VALUES (?, ?)",
+                (int(gid), int(account_id)),
+            )
+
+
+def update_colab_account_meta(account_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields: List[str] = []
+    values: List[Any] = []
+    if "proxy_id" in updates:
+        fields.append("proxy_id = ?")
+        values.append(int(updates["proxy_id"]) if updates["proxy_id"] else None)
+    if "owner_user_id" in updates:
+        fields.append("owner_user_id = ?")
+        values.append(int(updates["owner_user_id"]) if updates["owner_user_id"] else None)
+    if "owner_username" in updates:
+        fields.append("owner_username = ?")
+        values.append(str(updates["owner_username"] or ""))
+    if not fields:
+        return get_colab_account(account_id)
+    fields.append("updated_at = ?")
+    values.append(time.time())
+    values.append(int(account_id))
+    with db_session() as conn:
+        conn.execute(f"UPDATE colab_accounts SET {', '.join(fields)} WHERE id = ?", values)
+    return get_colab_account(account_id)
 
 
 def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:

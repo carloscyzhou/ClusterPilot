@@ -67,7 +67,7 @@ def _fmt_remaining(sec: int) -> str:
 def check_and_notify_expiring_servers() -> int:
     """Send countdown expiry reminder emails based on each server's configured reminder thresholds (in hours)."""
     cfg = db.get_smtp_config(include_password=False)
-    if not cfg.get("enabled") or not cfg.get("host"):
+    if not cfg.get("host"):
         return 0
 
     users = db.list_users()

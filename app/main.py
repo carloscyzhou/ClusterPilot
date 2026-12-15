@@ -1877,6 +1877,42 @@ async def start_colab_server_api(
 
 # ---------------- Resource Groups, Server History, Queue Reorder & SMTP ----------------
 
+@api_router.post("/api/colab/accounts/{account_id}/update")
+async def update_colab_account_api(
+    account_id: int,
+    payload: Dict[str, Any],
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    acc = db.get_colab_account(account_id)
+    if not acc:
+        raise HTTPException(status_code=404, detail="Colab 账号不存在")
+    is_admin = user.get("role") == "admin"
+    is_owner = acc.get("owner_user_id") is not None and int(acc["owner_user_id"]) == int(user["id"])
+    if not is_admin and not is_owner:
+        raise HTTPException(status_code=403, detail="仅管理员或创建人可编辑该 Colab 账号")
+    updates: Dict[str, Any] = {}
+    if "proxy_id" in payload:
+        updates["proxy_id"] = int(payload["proxy_id"]) if payload["proxy_id"] else None
+    if is_admin and "owner_user_id" in payload:
+        oid = payload.get("owner_user_id")
+        if oid:
+            ou = db.get_user_by_id(int(oid))
+            if not ou:
+                raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
+            updates["owner_user_id"] = int(ou["id"])
+            updates["owner_username"] = ou["username"]
+        else:
+            updates["owner_user_id"] = None
+            updates["owner_username"] = ""
+    updated = db.update_colab_account_meta(account_id, updates)
+    if is_admin and "group_ids" in payload and payload["group_ids"] is not None:
+        db.set_colab_account_groups(account_id, [int(g) for g in payload["group_ids"]])
+    audit_web(user, "colab.update", target_type="colab", target_id=account_id, target_name=acc.get("email", ""), request=request)
+    ws_manager.schedule_broadcast()
+    return {"ok": True, "account": updated}
+
+
 @api_router.get("/api/resource-groups")
 async def list_resource_groups_api(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     groups = db.list_resource_groups()

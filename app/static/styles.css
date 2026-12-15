@@ -878,20 +878,24 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 /* Resource Groups Card Grid */
 .rg-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(390px, 1fr));
+  gap: 18px;
 }
 .rg-card {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 15px 17px;
-  height: 226px;
+  padding: 18px 20px;
+  height: 244px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   overflow: hidden;
+}
+#view-tasks table {
+  table-layout: fixed;
+  width: 100%;
 }
 .rg-card-head {
   display: flex;
