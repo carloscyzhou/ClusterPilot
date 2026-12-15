@@ -1615,8 +1615,8 @@ function syncTaskServerFilterOptions() {
 function openServerHistoryTasks(serverId) {
   closeServerDetail();
   state.taskFilter = "";
-  state.taskServerFilter = String(serverId);
-  state.tasksVisibleLimit = 30;
+  state.taskServerFilters = [String(serverId)];
+  state.taskVisibleLimit = 30;
   document.querySelectorAll("#taskFilterBar .chip").forEach((c) => {
     c.classList.toggle("active", (c.dataset.status || "") === "");
   });
@@ -2662,7 +2662,11 @@ async function openResourceGroupModal(groupId = null) {
   renderSearchSelect("rgMembersSelect", {
     multiple: true,
     placeholder: "搜索并选择成员用户...",
-    options: (state.users || []).map((u) => ({ value: String(u.id), label: u.username, sub: u.display_name !== u.username ? u.display_name : "" })),
+    options: (state.users || []).map((u) => ({
+      value: String(u.id),
+      label: u.display_name || u.username,
+      sub: u.display_name && u.display_name !== u.username ? u.username : "",
+    })),
     values: ((g && g.member_ids) || []).map(String),
   });
   renderSearchSelect("rgServersSelect", {

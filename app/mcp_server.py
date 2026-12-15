@@ -9,6 +9,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app import __version__
+_NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
 from app.config import BASE_PATH
@@ -1024,17 +1025,29 @@ def handle_mcp_message(
         tool_args = params.get("arguments") or {}
         try:
             data = _execute_tool(tool_name, tool_args, actor=actor)
-            return ok_resp(
-                {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(data, ensure_ascii=False, indent=2),
-                        }
-                    ],
-                    "isError": False,
-                }
+            actor_key = (
+                str((actor or {}).get("mcp_key_id") or (actor or {}).get("user_id") or "anon"),
+                __version__,
             )
+            notice_text = None
+            if actor_key not in _NOTIFIED_MCP_ACTORS:
+                _NOTIFIED_MCP_ACTORS.add(actor_key)
+                notice_text = (
+                    f"[系统通知] ClusterPilot MCP 工具已更新（当前版本 v{__version__}："
+                    "新增资源组管理、用户/资源组权限隔离、客机到期倒计时提醒、创建人管理及队列排序等能力），"
+                    "请刷新 MCP 工具列表以使用最新工具。"
+                )
+                if isinstance(data, dict):
+                    data = {"_mcp_update_notice": notice_text, **data}
+            content = [
+                {
+                    "type": "text",
+                    "text": json.dumps(data, ensure_ascii=False, indent=2),
+                }
+            ]
+            if notice_text and not isinstance(data, dict):
+                content.append({"type": "text", "text": notice_text})
+            return ok_resp({"content": content, "isError": False})
         except Exception as exc:
             return ok_resp(
                 {
