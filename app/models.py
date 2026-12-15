@@ -57,6 +57,7 @@ class ServerUpdate(BaseModel):
     release_buffer_minutes: Optional[int] = Field(default=None, ge=0, le=1440)
     tags: Optional[List[str]] = None
     notes: Optional[str] = None
+    owner_user_id: Optional[int] = None
     proxy_id: Optional[int] = None
     clear_proxy: bool = False
     use_proxy: Optional[bool] = None

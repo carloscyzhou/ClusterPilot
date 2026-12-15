@@ -755,7 +755,10 @@ def list_audit_logs(
     params.append(max(0, int(offset)))
     with db_session() as conn:
         rows = conn.execute(
-            f"SELECT * FROM audit_logs {where} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            f"SELECT a.*, COALESCE(NULLIF(u.display_name, ''), a.username) AS display_name "
+            f"FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id "
+            f"{where.replace('username', 'a.username').replace('source', 'a.source').replace('action', 'a.action')} "
+            f"ORDER BY a.ts DESC, a.id DESC LIMIT ? OFFSET ?",
             params,
         ).fetchall()
         return [dict(r) for r in rows]
@@ -1164,6 +1167,8 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
         "colab_token_expires_at": "colab_token_expires_at",
         "colab_auto_stop_minutes": "colab_auto_stop_minutes",
         "expiry_notified_release_at": "expiry_notified_release_at",
+        "owner_user_id": "owner_user_id",
+        "owner_username": "owner_username",
     }
     for k, col in mapping.items():
         if k in updates:
@@ -1706,6 +1711,7 @@ def get_smtp_config(include_password: bool = False) -> Dict[str, Any]:
         "use_tls": bool(raw.get("use_tls", False)),
         "username": str(raw.get("username") or ""),
         "from_email": str(raw.get("from_email") or ""),
+        "from_name": str(raw.get("from_name") or "ClusterPilot"),
         "has_password": bool(pw_enc),
     }
     if include_password:
@@ -1728,6 +1734,7 @@ def set_smtp_config(data: Dict[str, Any]) -> Dict[str, Any]:
         "use_tls": bool(data.get("use_tls", existing.get("use_tls", False))),
         "username": str(data.get("username", existing.get("username", ""))).strip(),
         "from_email": str(data.get("from_email", existing.get("from_email", ""))).strip(),
+        "from_name": str(data.get("from_name", existing.get("from_name", "ClusterPilot"))).strip(),
         "password_enc": pw_enc,
     }
     set_setting("smtp_config", stored)

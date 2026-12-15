@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261215b" />
+  <link rel="stylesheet" href="static/styles.css?v=20261215c" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -135,7 +135,7 @@
           <h1 class="page-title">集群总览</h1>
         </div>
         <div class="header-actions">
-          <button class="btn btn-primary" onclick="openTaskModal()">+ 新建训练任务</button>
+          <div class="ss-wrap" id="ssDashboardScope" style="min-width:170px;"></div>
         </div>
       </div>
 
@@ -163,7 +163,6 @@
           <button type="button" class="chip active" data-provider="all" onclick="setDashboardProviderFilter('all')">全部</button>
           <button type="button" class="chip" data-provider="ssh" onclick="setDashboardProviderFilter('ssh')">客机</button>
           <button type="button" class="chip" data-provider="colab" onclick="setDashboardProviderFilter('colab')">Colab</button>
-          <div class="ss-wrap" id="ssDashboardScope"></div>
         </div>
       </div>
       <div class="server-grid" id="dashboardServers">
@@ -338,7 +337,7 @@
           </div>
         </div>
         <div id="newKeyReveal" class="key-reveal" style="display:none;"></div>
-        <div class="table-wrap">
+        <div class="table-wrap mcp-keys-scroll">
           <table>
             <thead>
               <tr>
@@ -404,7 +403,7 @@
           <h1 class="page-title">操作审计日志</h1>
         </div>
         <div class="header-actions">
-          <input type="text" id="auditFilterUser" placeholder="按用户名筛选" style="width:140px;" oninput="loadAuditLogs()" />
+          <div class="ss-wrap" id="ssAuditUser" style="min-width:150px;"></div>
           <select id="auditFilterSource" style="width:120px;" onchange="loadAuditLogs()">
             <option value="">全部来源</option>
             <option value="web">Web 控制台</option>
@@ -513,9 +512,13 @@
                 <label>SMTP 密码 / 授权码</label>
                 <input type="password" id="smtpPass" autocomplete="new-password" placeholder="留空不修改已保存密码" />
               </div>
-              <div class="form-group full">
-                <label>发件人邮箱 (From)</label>
-                <input type="text" id="smtpFrom" placeholder="留空默认使用 SMTP 用户名" />
+              <div class="form-group">
+                <label>发件人邮箱地址</label>
+                <input type="text" id="smtpFrom" placeholder="如 system_noreply@wulianxx.com" />
+              </div>
+              <div class="form-group">
+                <label>发件人显示名称</label>
+                <input type="text" id="smtpFromName" placeholder="如 ClusterPilot" />
               </div>
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:10px;flex-wrap:wrap;">
@@ -803,6 +806,10 @@
             <div class="form-group full">
               <label>标签</label>
               <input type="text" id="srvTags" placeholder="A100, 实验室, 8卡" />
+            </div>
+            <div class="form-group full" id="srvOwnerRow" style="display:none;">
+              <label>创建人</label>
+              <div class="ss-wrap ss-full" id="srvOwnerSelect"></div>
             </div>
             <div class="form-group full">
               <label>备注</label>
@@ -1151,13 +1158,15 @@
       <form id="resourceGroupForm" onsubmit="submitResourceGroupForm(event)">
         <div class="modal-body">
           <input type="hidden" id="rgId" />
-          <div class="form-group">
-            <label>资源组名称 *</label>
-            <input type="text" id="rgName" required placeholder="例如 LLM 研发组" />
-          </div>
-          <div class="form-group">
-            <label>说明</label>
-            <input type="text" id="rgDesc" placeholder="可选备注" />
+          <div class="form-grid" style="margin-bottom:12px;">
+            <div class="form-group" style="margin-bottom:0;">
+              <label>资源组名称 *</label>
+              <input type="text" id="rgName" required placeholder="例如 LLM 研发组" />
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label>说明</label>
+              <input type="text" id="rgDesc" placeholder="可选备注" />
+            </div>
           </div>
           <div class="form-group">
             <label>成员用户</label>
@@ -1235,6 +1244,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261215b"></script>
+  <script src="static/app.js?v=20261215c"></script>
 </body>
 </html>

@@ -385,10 +385,17 @@ function syncOccupancyBadgesInPlace() {
   }
 }
 
-function applyClusterSnapshot(summary, servers, tasks) {
+function applyClusterSnapshot(summary, servers, tasks, resourceGroups = null) {
   state.summary = summary;
   state.servers = servers || [];
   state.tasks = tasks || [];
+  if (Array.isArray(resourceGroups)) {
+    state.resourceGroups = resourceGroups;
+    syncDashboardScopeOptions();
+    if (state.activeView === "groups") {
+      renderResourceGroupsGrid();
+    }
+  }
   renderDashboard();
   renderServersTable();
   renderTasks();
@@ -408,12 +415,13 @@ function applyClusterSnapshot(summary, servers, tasks) {
 async function fetchStateViaHttp() {
   if (!state.token || !state.user) return;
   try {
-    const [summary, servers, tasks] = await Promise.all([
+    const [summary, servers, tasks, rgRes] = await Promise.all([
       api("/api/summary"),
       api("/api/servers"),
       api("/api/tasks"),
+      api("/api/resource-groups").catch(() => ({ groups: state.resourceGroups || [] })),
     ]);
-    applyClusterSnapshot(summary, servers, tasks);
+    applyClusterSnapshot(summary, servers, tasks, rgRes.groups || []);
     if (state.detailServerId !== null) {
       const detail = await api(`/api/servers/${state.detailServerId}/detail`);
       if (state.detailServerId !== null) {
@@ -482,7 +490,7 @@ function connectSseStream() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "state") {
-        applyClusterSnapshot(msg.summary, msg.servers, msg.tasks);
+        applyClusterSnapshot(msg.summary, msg.servers, msg.tasks, msg.resource_groups);
       }
     } catch {}
   };
@@ -591,7 +599,7 @@ function connectWebSocket() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "state") {
-        applyClusterSnapshot(msg.summary, msg.servers, msg.tasks);
+        applyClusterSnapshot(msg.summary, msg.servers, msg.tasks, msg.resource_groups);
       } else if (msg.type === "server_detail" && msg.server_id === state.detailServerId) {
         state.detailData = msg;
         renderServerDetail();
@@ -1549,11 +1557,19 @@ function syncTaskServerFilterOptions() {
     const isAdmin = !!(state.user && state.user.role === "admin");
     userWrap.style.display = isAdmin ? "inline-block" : "none";
     if (isAdmin) {
-      const names = Array.from(new Set((state.tasks || []).map((t) => t.created_by_username).filter(Boolean))).sort();
+      const userMap = new Map();
+      (state.tasks || []).forEach((t) => {
+        if (t.created_by_username && !userMap.has(t.created_by_username)) {
+          userMap.set(t.created_by_username, t.created_by_display_name || t.created_by_username);
+        }
+      });
+      const userOpts = Array.from(userMap.entries())
+        .sort((a, b) => a[1].localeCompare(b[1]))
+        .map(([uname, dname]) => ({ value: uname, label: dname, sub: dname !== uname ? uname : "" }));
       renderSearchSelect("ssTaskUser", {
         multiple: false,
         placeholder: "全部用户",
-        options: [{ value: "", label: "全部用户" }, ...names.map((n) => ({ value: n, label: n }))],
+        options: [{ value: "", label: "全部用户" }, ...userOpts],
         value: state.taskUserFilter || "",
         onChange: (v) => setTaskUserFilter(v),
       });
@@ -1561,26 +1577,23 @@ function syncTaskServerFilterOptions() {
   }
   const srvWrap = document.getElementById("ssTaskServer");
   if (srvWrap) {
+    const rgOpts = (state.resourceGroups || []).map((g) => ({
+      value: `rg:${g.id}`,
+      label: `资源组 · ${g.name}`,
+      sub: `${(g.server_ids || []).length} 节点`,
+    }));
+    const srvOpts = (state.servers || []).map((s) => ({
+      value: String(s.id),
+      label: s.name,
+      sub: s.host || "",
+    }));
     renderSearchSelect("ssTaskServer", {
       multiple: false,
-      placeholder: "全部算力",
-      options: [{ value: "", label: "全部算力" }, ...(state.servers || []).map((s) => ({ value: String(s.id), label: s.name }))],
+      placeholder: "全部算力 / 资源组",
+      options: [{ value: "", label: "全部算力 / 资源组" }, ...rgOpts, ...srvOpts],
       value: state.taskServerFilter || "",
       onChange: (v) => setTaskServerFilter(v),
     });
-  }
-  return;
-  const sel = document.getElementById("taskServerFilter");
-  if (!sel) return;
-  const cur = state.taskServerFilter || "";
-  const opts = [`<option value="">全部客机</option>`].concat(
-    (state.servers || []).map((s) => `<option value="${s.id}" ${String(s.id) === cur ? "selected" : ""}>${esc(s.name)}</option>`)
-  );
-  const html = opts.join("");
-  if (sel.dataset.lastHtml !== html) {
-    sel.innerHTML = html;
-    sel.dataset.lastHtml = html;
-    sel.value = cur;
   }
 }
 
@@ -1612,7 +1625,14 @@ function getFilteredTasks() {
     if (state.taskFilter && t.status !== state.taskFilter) return false;
     if (state.taskServerFilter) {
       const sid = String(t.assigned_server_id || t.server_id || "");
-      if (sid !== state.taskServerFilter) return false;
+      if (state.taskServerFilter.startsWith("rg:")) {
+        const gid = Number(state.taskServerFilter.slice(3));
+        const grp = (state.resourceGroups || []).find((g) => g.id === gid);
+        const sids = new Set((grp && grp.server_ids) || []);
+        if (!sid || !sids.has(Number(sid))) return false;
+      } else if (sid !== state.taskServerFilter) {
+        return false;
+      }
     }
     return true;
   });
@@ -1871,7 +1891,7 @@ function renderServerDetail() {
           <td>${badgeHtml(t.status)}</td>
           <td class="mono">${esc(t.allocated_gpus || "CPU")}</td>
           <td class="mono">CPU ${ru.cpu_percent ?? 0}% · RAM ${ru.rss_mb ?? 0}MB · VRAM ${ru.gpu_mem_mb ?? 0}MB</td>
-          <td>${esc(t.created_by_username || "-")}</td>
+          <td>${esc(t.created_by_display_name || t.created_by_username || "-")}</td>
           <td>
             <div class="action-row">
               ${t.status === "running" ? `<button class="btn btn-xs btn-warning" onclick="controlTask(${t.id}, 'pause')">暂停</button>` : ""}
@@ -1943,7 +1963,7 @@ function renderServerDetail() {
           return `
           <tr>
             <td><strong>#${t.id} ${esc(t.name)}</strong></td>
-            <td>${esc(t.created_by_username || "-")}</td>
+            <td>${esc(t.created_by_display_name || t.created_by_username || "-")}</td>
             <td>${badgeHtml(t.status)}</td>
             <td class="mono">${esc(dur)}</td>
             <td class="mono">${esc(cuTxt)}</td>
@@ -2108,7 +2128,7 @@ function renderAuditRowHtml(l) {
   return `
     <tr>
       <td class="mono">${esc(fmtTime(l.ts))}</td>
-      <td style="font-weight:600;">${esc(l.username)}</td>
+      <td style="font-weight:600;">${esc(l.display_name || l.username)}</td>
       <td>${srcBadge}</td>
       <td class="mono" style="color:#93c5fd;">${esc(l.action)}</td>
       <td>${esc(l.target_type)} ${l.target_name ? `<strong>${esc(l.target_name)}</strong>` : ""} ${l.target_id ? `<span class="mono" style="color:var(--text-muted);">#${esc(l.target_id)}</span>` : ""}</td>
@@ -2117,9 +2137,33 @@ function renderAuditRowHtml(l) {
     </tr>`;
 }
 
+function syncAuditUserFilter() {
+  const wrap = document.getElementById("ssAuditUser");
+  if (!wrap) return;
+  const userMap = new Map();
+  (state.users || []).forEach((u) => userMap.set(u.username, u.display_name || u.username));
+  (state.auditLogs || []).forEach((l) => {
+    if (l.username && !userMap.has(l.username)) userMap.set(l.username, l.display_name || l.username);
+  });
+  const opts = Array.from(userMap.entries())
+    .sort((a, b) => a[1].localeCompare(b[1]))
+    .map(([uname, dname]) => ({ value: uname, label: dname, sub: dname !== uname ? uname : "" }));
+  renderSearchSelect("ssAuditUser", {
+    multiple: false,
+    placeholder: "全部操作人",
+    options: [{ value: "", label: "全部操作人" }, ...opts],
+    value: state.auditUserFilter || "",
+    onChange: (v) => {
+      state.auditUserFilter = v || "";
+      loadAuditLogs();
+    },
+  });
+}
+
 async function loadAuditLogs(silent = false, append = false) {
   if (state.auditLoading) return;
   if (append && !state.auditHasMore) return;
+  syncAuditUserFilter();
 
   const pageSize = 40;
   if (!append) {
@@ -2128,7 +2172,7 @@ async function loadAuditLogs(silent = false, append = false) {
   }
 
   const params = new URLSearchParams();
-  const u = document.getElementById("auditFilterUser").value.trim();
+  const u = (state.auditUserFilter || "").trim();
   const s = document.getElementById("auditFilterSource").value;
   const a = document.getElementById("auditFilterAction").value.trim();
   if (u) params.set("username", u);
@@ -2254,6 +2298,23 @@ function ssToggleOpen(containerId) {
   document.querySelectorAll(".ss-wrap.open").forEach((el) => el.classList.remove("open"));
   if (opening) {
     wrap.classList.add("open");
+    const trigger = wrap.querySelector(".ss-trigger");
+    const dd = wrap.querySelector(".ss-dropdown");
+    if (trigger && dd) {
+      const r = trigger.getBoundingClientRect();
+      const ddW = Math.max(r.width, 195);
+      const left = Math.min(r.left, Math.max(8, window.innerWidth - ddW - 8));
+      dd.style.width = `${ddW}px`;
+      dd.style.left = `${left}px`;
+      const spaceBelow = window.innerHeight - r.bottom;
+      if (spaceBelow < 230 && r.top > 230) {
+        dd.style.top = "auto";
+        dd.style.bottom = `${window.innerHeight - r.top + 4}px`;
+      } else {
+        dd.style.bottom = "auto";
+        dd.style.top = `${r.bottom + 4}px`;
+      }
+    }
     const inp = wrap.querySelector(".ss-search");
     if (inp) inp.focus();
   }
@@ -2431,28 +2492,43 @@ function renderResourceGroupsGrid() {
   }
   const srvMap = Object.fromEntries((state.servers || []).map((s) => [s.id, s]));
   const colabMap = Object.fromEntries((state.colabAccounts || []).map((a) => [a.id, a]));
+  const renderLimitedPills = (items, emptyText, renderOne, getLabel) => {
+    if (!items.length) return `<span style="color:var(--text-muted);font-size:12px;">${emptyText}</span>`;
+    const maxShow = 3;
+    const shown = items.slice(0, maxShow).map(renderOne).join("");
+    if (items.length <= maxShow) return shown;
+    const allNames = items.map(getLabel).join("、");
+    return `${shown}<span class="rg-pill rg-pill-more" title="${esc(allNames)}">+${items.length - maxShow} ...</span>`;
+  };
   grid.innerHTML = groups
     .map((g) => {
-      const membersHtml = (g.members || []).length
-        ? g.members.map((m) => `<span class="rg-pill">${esc(m.display_name || m.username)}</span>`).join("")
-        : `<span style="color:var(--text-muted);font-size:12px;">暂无成员</span>`;
-      const srvsHtml = (g.server_ids || []).length
-        ? g.server_ids
-            .map((id) => {
-              const s = srvMap[id];
-              const on = s && s.status === "online";
-              return `<span class="rg-pill"><span class="rg-dot ${on ? "on" : ""}"></span>${esc(s ? s.name : `#${id}`)}</span>`;
-            })
-            .join("")
-        : `<span style="color:var(--text-muted);font-size:12px;">暂无客机</span>`;
-      const colabsHtml = (g.colab_account_ids || []).length
-        ? g.colab_account_ids
-            .map((id) => {
-              const a = colabMap[id];
-              return `<span class="rg-pill">${esc(a ? a.email : `Colab #${id}`)}</span>`;
-            })
-            .join("")
-        : `<span style="color:var(--text-muted);font-size:12px;">暂无 Colab</span>`;
+      const membersHtml = renderLimitedPills(
+        g.members || [],
+        "暂无成员",
+        (m) => `<span class="rg-pill" title="${esc(m.display_name || m.username)}">${esc(m.display_name || m.username)}</span>`,
+        (m) => m.display_name || m.username
+      );
+      const srvsHtml = renderLimitedPills(
+        g.server_ids || [],
+        "暂无客机",
+        (id) => {
+          const s = srvMap[id];
+          const on = s && s.status === "online";
+          const name = s ? s.name : `#${id}`;
+          return `<span class="rg-pill" title="${esc(name)}"><span class="rg-dot ${on ? "on" : ""}"></span>${esc(name)}</span>`;
+        },
+        (id) => (srvMap[id] ? srvMap[id].name : `#${id}`)
+      );
+      const colabsHtml = renderLimitedPills(
+        g.colab_account_ids || [],
+        "暂无 Colab",
+        (id) => {
+          const a = colabMap[id];
+          const name = a ? a.email : `Colab #${id}`;
+          return `<span class="rg-pill" title="${esc(name)}">${esc(name)}</span>`;
+        },
+        (id) => (colabMap[id] ? colabMap[id].email : `Colab #${id}`)
+      );
       return `
       <div class="rg-card">
         <div class="rg-card-head">
@@ -2564,6 +2640,8 @@ async function loadSmtpSettings() {
     document.getElementById("smtpUser").value = c.username || "";
     document.getElementById("smtpPass").value = "";
     document.getElementById("smtpFrom").value = c.from_email || "";
+    const fnEl = document.getElementById("smtpFromName");
+    if (fnEl) fnEl.value = c.from_name || "ClusterPilot";
     document.getElementById("smtpEnabled").checked = !!c.enabled;
     document.getElementById("smtpSsl").checked = c.use_ssl !== false;
     document.getElementById("smtpTls").checked = !!c.use_tls;
@@ -2580,6 +2658,7 @@ async function saveSmtpSettings(e) {
     port: Number(document.getElementById("smtpPort").value || 465),
     username: document.getElementById("smtpUser").value.trim(),
     from_email: document.getElementById("smtpFrom").value.trim(),
+    from_name: (document.getElementById("smtpFromName") ? document.getElementById("smtpFromName").value.trim() : ""),
     use_ssl: document.getElementById("smtpSsl").checked,
     use_tls: document.getElementById("smtpTls").checked,
   };
@@ -2753,17 +2832,45 @@ function setDashboardProviderFilter(mode) {
 function renderDashboard() {
   const s = state.summary;
   if (!s) return;
-  const running = (s.tasks_by_status && s.tasks_by_status.running) || 0;
-  const queued = (s.tasks_by_status && s.tasks_by_status.queued) || 0;
-  const paused = (s.tasks_by_status && s.tasks_by_status.paused) || 0;
+  const scope = state.dashboardScope || "all";
+  let scopedServers = state.servers || [];
+  let scopedColabs = state.colabAccounts || [];
+  let scopedTasks = state.tasks || [];
+  if (scope === "mine" && state.user) {
+    const uid = state.user.id;
+    scopedServers = scopedServers.filter((x) => x.owner_user_id === uid);
+    scopedColabs = scopedColabs.filter((x) => x.owner_user_id === uid);
+    scopedTasks = scopedTasks.filter((t) => t.created_by_user_id === uid);
+  } else if (scope.startsWith("group:")) {
+    const gid = Number(scope.slice(6));
+    const grp = (state.resourceGroups || []).find((g) => g.id === gid);
+    const sids = new Set((grp && grp.server_ids) || []);
+    const cids = new Set((grp && grp.colab_account_ids) || []);
+    scopedServers = scopedServers.filter((x) => sids.has(x.id));
+    scopedColabs = scopedColabs.filter((x) => cids.has(x.id));
+    scopedTasks = scopedTasks.filter((t) => sids.has(t.assigned_server_id) || sids.has(t.server_id));
+  }
 
-  const onlineServers = (state.servers || []).filter((x) => x.status === "online");
+  const serversTotal = scopedServers.length;
+  const serversOnline = scopedServers.filter((x) => x.status === "online").length;
+  const serversOffline = serversTotal - serversOnline;
+  const expSoon = scopedServers.filter((x) => x.is_expiring_soon).length;
+
+  const running = scope === "all" ? ((s.tasks_by_status && s.tasks_by_status.running) || 0) : scopedTasks.filter((t) => t.status === "running").length;
+  const queued = scope === "all" ? ((s.tasks_by_status && s.tasks_by_status.queued) || 0) : scopedTasks.filter((t) => t.status === "queued").length;
+  const paused = scope === "all" ? ((s.tasks_by_status && s.tasks_by_status.paused) || 0) : scopedTasks.filter((t) => t.status === "paused").length;
+
+  const onlineServers = scopedServers.filter((x) => x.status === "online");
   let totalVramMb = 0;
   let usedVramMb = 0;
   let gpuUtilSum = 0;
   let gpuCntLive = 0;
+  let gpusTotal = 0;
+  let gpusAllocated = 0;
   for (const srv of onlineServers) {
     const gpus = (srv.last_metrics && srv.last_metrics.gpus) || [];
+    gpusTotal += gpus.length;
+    gpusAllocated += Number(srv.allocated_gpus || 0);
     for (const g of gpus) {
       totalVramMb += Number(g.mem_total_mb || 0);
       usedVramMb += Number(g.mem_used_mb || 0);
@@ -2771,34 +2878,32 @@ function renderDashboard() {
       gpuCntLive += 1;
     }
   }
+  const gpusFree = Math.max(0, gpusTotal - gpusAllocated);
   const avgGpuUtil = gpuCntLive ? Math.round(gpuUtilSum / gpuCntLive) : 0;
   const totalVramGb = Math.round(totalVramMb / 1024);
   const usedVramGb = Math.round(usedVramMb / 1024);
-  const onlinePct = s.servers_total ? Math.round((s.servers_online / s.servers_total) * 100) : 0;
-  const gpuAllocPct = s.gpus_total ? Math.round((s.gpus_allocated / s.gpus_total) * 100) : 0;
+  const onlinePct = serversTotal ? Math.round((serversOnline / serversTotal) * 100) : 0;
+  const gpuAllocPct = gpusTotal ? Math.round((gpusAllocated / gpusTotal) * 100) : 0;
   const activeTotal = running + queued + paused;
   const taskRunPct = activeTotal ? Math.round((running / activeTotal) * 100) : 0;
-  const colabAccCnt = Number(s.colab_accounts_total || 0);
-  const colabCu = Number(s.colab_total_balance_cu || 0);
-  const colabRate = Number(s.colab_total_rate_hourly || 0);
-  const colabInsts = Number(s.colab_active_assignments || 0);
-  const colabBarPct = colabAccCnt > 0 ? Math.min(100, Math.round((colabCu / Math.max(100, colabAccCnt * 500)) * 100)) : 0;
-
-  const expSoon = Number(s.servers_expiring_soon || 0);
+  const colabAccCnt = scope === "all" ? Number(s.colab_accounts_total || 0) : scopedColabs.length;
+  const colabCu = scope === "all" ? Number(s.colab_total_balance_cu || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.ccu_balance || 0), 0);
+  const colabRate = scope === "all" ? Number(s.colab_total_rate_hourly || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.ccu_rate_hourly || 0), 0);
+  const colabInsts = scope === "all" ? Number(s.colab_active_assignments || 0) : scopedColabs.reduce((acc, a) => acc + Number(a.active_assignments || 0), 0);
 
   document.getElementById("kpiGrid").innerHTML = `
     <div class="kpi-card" style="--kpi-accent:#34d399;">
       <div class="kpi-top">
         <span class="kpi-label">算力节点</span>
-        <span class="kpi-pill ${s.servers_offline > 0 ? "warn" : "ok"}">${s.servers_offline > 0 ? `${s.servers_offline} 离线` : "全部在线"}</span>
+        <span class="kpi-pill ${serversOffline > 0 ? "warn" : "ok"}">${serversOffline > 0 ? `${serversOffline} 离线` : "全部在线"}</span>
       </div>
       <div class="kpi-main">
-        <span class="kpi-value mono">${s.servers_online}</span>
-        <span class="kpi-unit">/ ${s.servers_total} 台</span>
+        <span class="kpi-value mono">${serversOnline}</span>
+        <span class="kpi-unit">/ ${serversTotal} 台</span>
       </div>
       <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${onlinePct}%;"></div></div>
       <div class="kpi-foot">
-        <span>在线 ${s.servers_online} · 离线 ${s.servers_offline}</span>
+        <span>在线 ${serversOnline} · 离线 ${serversOffline}</span>
         <span style="${expSoon > 0 ? "color:#fbbf24;font-weight:600;" : ""}">即将到期 ${expSoon} 台</span>
       </div>
     </div>
@@ -2809,12 +2914,12 @@ function renderDashboard() {
         <span class="kpi-pill info">算力 ${avgGpuUtil}%</span>
       </div>
       <div class="kpi-main">
-        <span class="kpi-value mono">${s.gpus_free}</span>
-        <span class="kpi-unit">空闲 / ${s.gpus_total} 卡</span>
+        <span class="kpi-value mono">${gpusFree}</span>
+        <span class="kpi-unit">空闲 / ${gpusTotal} 卡</span>
       </div>
       <div class="kpi-bar"><div class="kpi-bar-fill" style="width:${gpuAllocPct}%;"></div></div>
       <div class="kpi-foot">
-        <span>已分配 ${s.gpus_allocated} 卡</span>
+        <span>已分配 ${gpusAllocated} 卡</span>
         <span class="mono">显存 ${usedVramGb}/${totalVramGb}G</span>
       </div>
     </div>
@@ -2909,7 +3014,7 @@ function renderDashboard() {
                 <span class="dash-task-chip">${esc(t.server_name || "待分配")}</span>
                 ${t.allocated_gpus ? `<span class="dash-task-chip gpu mono">G${esc(t.allocated_gpus)}</span>` : ""}
                 <span class="mono">${esc(metricTxt)}</span>
-                ${t.created_by_username ? `<span>· ${esc(t.created_by_username)}</span>` : ""}
+                ${(t.created_by_display_name || t.created_by_username) ? `<span>· ${esc(t.created_by_display_name || t.created_by_username)}</span>` : ""}
               </div>
               <div class="dash-task-actions" onclick="event.stopPropagation()">
                 <button type="button" class="btn-act-icon danger" onclick="controlTask(${t.id}, 'stop')" data-tip="停止任务" aria-label="停止任务"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg></button>
@@ -3252,7 +3357,7 @@ function renderServersTable() {
             <span class="drag-handle" title="拖动调整客机顺序">${gripSvg}</span>
             <div>
               <div style="font-weight:600;">${esc(s.name)}${s.use_proxy ? ` <span class="badge badge-purple" style="min-width:40px;height:18px;line-height:18px;font-size:10px;margin-left:4px;" data-tip="代理: ${esc(s.proxy_name || "自定义")} (${esc(s.proxy_url || "系统代理")})">${esc(s.proxy_name || "代理")}</span>` : ""}</div>
-              <div class="mono" style="color:var(--text-muted);font-size:11px;">${esc(s.username)}@${esc(s.host)}:${s.port}${s.owner_username ? ` · 添加人 ${esc(s.owner_username)}` : ""}</div>
+              <div class="mono" style="color:var(--text-muted);font-size:11px;">${esc(s.username)}@${esc(s.host)}:${s.port} · 创建人 ${esc(s.owner_display_name || s.owner_username || "未分配")}</div>
             </div>
           </div>
         </td>
@@ -3348,7 +3453,7 @@ function renderTasks() {
         <td>${modeBadge} ${esc(t.server_name || "待分配")} ${t.allocated_gpus ? `<span class="mono" style="color:#67e8f9;">[G${esc(t.allocated_gpus)}]</span>` : ""}</td>
         <td class="mono">${t.gpu_count}G · ${t.cpu_cores}C · ${t.estimated_duration_minutes || 0}m · P${t.priority}</td>
         <td>${usageHtml}</td>
-        <td>${esc(t.created_by_username || "-")}</td>
+        <td>${esc(t.created_by_display_name || t.created_by_username || "-")}</td>
         <td>${actionsHtml}</td>
       </tr>`;
     })
@@ -4036,7 +4141,23 @@ async function openServerModal(serverId = null) {
     document.getElementById("srvTags").value = (s.tags || []).join(", ");
     document.getElementById("srvNotes").value = s.notes || "";
     setServerAuthType(s.auth_type || "password");
+    const ownerRow = document.getElementById("srvOwnerRow");
+    if (ownerRow) {
+      const isAdmin = !!(state.user && state.user.role === "admin");
+      ownerRow.style.display = isAdmin ? "block" : "none";
+      if (isAdmin) {
+        if (!state.users) state.users = await api("/api/users").catch(() => []);
+        renderSearchSelect("srvOwnerSelect", {
+          multiple: false,
+          placeholder: "选择创建人...",
+          options: [{ value: "", label: "未分配" }, ...(state.users || []).map((u) => ({ value: String(u.id), label: u.display_name || u.username, sub: u.username }))],
+          value: s.owner_user_id ? String(s.owner_user_id) : "",
+        });
+      }
+    }
   } else {
+    const ownerRow = document.getElementById("srvOwnerRow");
+    if (ownerRow) ownerRow.style.display = "none";
     if (switchWrap) switchWrap.style.display = "block";
     setAddComputeTab("ssh");
     document.getElementById("serverModalTitle").textContent = "添加算力";
@@ -4073,6 +4194,11 @@ async function submitServerForm(e) {
       notes: document.getElementById("srvNotes").value.trim(),
       occupancy_enabled: document.getElementById("srvOccEnabled") ? document.getElementById("srvOccEnabled").checked : true,
     };
+    const ownerRow = document.getElementById("srvOwnerRow");
+    if (sid && ownerRow && ownerRow.style.display !== "none" && state.user && state.user.role === "admin") {
+      const ov = ssGetValues("srvOwnerSelect");
+      payload.owner_user_id = ov ? Number(ov) : null;
+    }
     const proxyVal = document.getElementById("srvProxyId").value;
     if (proxyVal) {
       payload.proxy_id = Number(proxyVal);
@@ -4548,7 +4674,7 @@ async function openTaskLogs(taskId) {
     document.getElementById("logModalMeta").innerHTML = t
       ? `<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;">
           ${badgeHtml(t.status)}
-          <span>提交人: <strong>${esc(t.created_by_username || "-")}</strong></span>
+          <span>提交人: <strong>${esc(t.created_by_display_name || t.created_by_username || "-")}</strong></span>
           <span>客机: <strong>${esc(t.server_name || "-")}</strong></span>
           <span>GPU: <strong class="mono">${esc(t.allocated_gpus || "CPU")}</strong></span>
           ${t.remote_dir ? `<span>输出目录: <strong class="mono">${esc(t.remote_dir)}</strong></span>` : ""}

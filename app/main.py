@@ -414,6 +414,20 @@ def update_user(
     if not existing:
         raise HTTPException(status_code=404, detail="用户不存在")
     updates = payload.model_dump(exclude_unset=True)
+    if "owner_user_id" in updates:
+        if user.get("role") != "admin":
+            updates.pop("owner_user_id", None)
+        else:
+            oid = updates.get("owner_user_id")
+            if oid is not None:
+                owner_u = db.get_user_by_id(int(oid))
+                if not owner_u:
+                    raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
+                updates["owner_user_id"] = int(owner_u["id"])
+                updates["owner_username"] = owner_u["username"]
+            else:
+                updates["owner_user_id"] = None
+                updates["owner_username"] = ""
     if int(admin["id"]) == user_id:
         if updates.get("is_active") is False:
             raise HTTPException(status_code=400, detail="不能禁用当前登录的管理员账号")
@@ -605,6 +619,20 @@ def update_proxy_endpoint(
     if not existing:
         raise HTTPException(status_code=404, detail="代理配置不存在")
     updates = payload.model_dump(exclude_unset=True)
+    if "owner_user_id" in updates:
+        if user.get("role") != "admin":
+            updates.pop("owner_user_id", None)
+        else:
+            oid = updates.get("owner_user_id")
+            if oid is not None:
+                owner_u = db.get_user_by_id(int(oid))
+                if not owner_u:
+                    raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
+                updates["owner_user_id"] = int(owner_u["id"])
+                updates["owner_username"] = owner_u["username"]
+            else:
+                updates["owner_user_id"] = None
+                updates["owner_username"] = ""
     try:
         updated = db.update_proxy(proxy_id, updates)
     except sqlite3.IntegrityError:
@@ -797,6 +825,20 @@ async def update_server(
     if not db.can_manage_server(user, existing):
         raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可修改此节点")
     updates = payload.model_dump(exclude_unset=True)
+    if "owner_user_id" in updates:
+        if user.get("role") != "admin":
+            updates.pop("owner_user_id", None)
+        else:
+            oid = updates.get("owner_user_id")
+            if oid is not None:
+                owner_u = db.get_user_by_id(int(oid))
+                if not owner_u:
+                    raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
+                updates["owner_user_id"] = int(owner_u["id"])
+                updates["owner_username"] = owner_u["username"]
+            else:
+                updates["owner_user_id"] = None
+                updates["owner_username"] = ""
     target_auth = updates.get("auth_type") or existing.get("auth_type") or "password"
     if target_auth == "key":
         key_val = (updates.get("ssh_private_key") or "").strip() or (existing.get("ssh_private_key") or "").strip()
@@ -1081,8 +1123,11 @@ def list_tasks(
         uid = int(user["id"])
         tasks = [t for t in tasks if int(t.get("created_by_user_id") or 0) == uid]
     servers_by_id = {int(s["id"]): s for s in db.list_servers()}
+    users_by_id = {int(u["id"]): u for u in db.list_users()}
     now = time.time()
     for t in tasks:
+        u = users_by_id.get(int(t.get("created_by_user_id") or 0))
+        t["created_by_display_name"] = (u.get("display_name") or u.get("username")) if u else (t.get("created_by_username") or "")
         srv = servers_by_id.get(t["assigned_server_id"]) or servers_by_id.get(t["server_id"])
         t["server_name"] = srv["name"] if srv else ""
         t["server_release_at"] = srv.get("release_at") if srv else None
@@ -1250,6 +1295,20 @@ async def update_task(
     if not existing:
         raise HTTPException(status_code=404, detail="任务不存在")
     updates = payload.model_dump(exclude_unset=True)
+    if "owner_user_id" in updates:
+        if user.get("role") != "admin":
+            updates.pop("owner_user_id", None)
+        else:
+            oid = updates.get("owner_user_id")
+            if oid is not None:
+                owner_u = db.get_user_by_id(int(oid))
+                if not owner_u:
+                    raise HTTPException(status_code=400, detail="指定的创建人用户不存在")
+                updates["owner_user_id"] = int(owner_u["id"])
+                updates["owner_username"] = owner_u["username"]
+            else:
+                updates["owner_user_id"] = None
+                updates["owner_username"] = ""
     updated = db.update_task(task_id, updates)
     audit_web(
         user,
@@ -1927,19 +1986,24 @@ async def test_smtp_settings_api(
     payload: Optional[Dict[str, Any]] = None,
     admin: Dict[str, Any] = Depends(require_admin),
 ) -> Dict[str, Any]:
-    from app.mailer import send_email
-    to_email = str((payload or {}).get("to_email") or admin.get("email") or "").strip()
-    if not to_email:
-        raise HTTPException(status_code=400, detail="请先在当前管理员账号中填写邮箱，或指定测试收件邮箱")
-    ok, msg = await asyncio.to_thread(
-        send_email,
-        [to_email],
-        "[ClusterPilot] SMTP 邮件通知测试",
-        "您好，这是一封来自 ClusterPilot 的测试邮件，说明您的 SMTP 邮件到期提醒配置已生效。",
-    )
-    if not ok:
-        raise HTTPException(status_code=400, detail=msg)
-    return {"ok": True, "message": msg}
+    try:
+        from app.mailer import send_email
+        to_email = str((payload or {}).get("to_email") or admin.get("email") or "").strip()
+        if not to_email:
+            raise HTTPException(status_code=400, detail="请先在当前管理员账号中填写邮箱，或指定测试收件邮箱")
+        ok, msg = await asyncio.to_thread(
+            send_email,
+            [to_email],
+            "[ClusterPilot] SMTP 邮件通知测试",
+            "您好，这是一封来自 ClusterPilot 的测试邮件，说明您的 SMTP 邮件到期提醒配置已生效。",
+        )
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "message": msg}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"发送测试邮件失败: {exc}")
 
 
 app.include_router(api_router)

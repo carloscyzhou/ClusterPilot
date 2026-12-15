@@ -75,6 +75,14 @@ def build_cluster_snapshot() -> Dict[str, Any]:
                 deadline_risk = True
         t["deadline_risk"] = deadline_risk
 
+    users_by_id = {int(u["id"]): u for u in db.list_users()}
+    for s in servers:
+        ou = users_by_id.get(int(s.get("owner_user_id") or 0))
+        s["owner_display_name"] = (ou.get("display_name") or ou.get("username")) if ou else (s.get("owner_username") or "")
+    for t in tasks:
+        cu = users_by_id.get(int(t.get("created_by_user_id") or 0))
+        t["created_by_display_name"] = (cu.get("display_name") or cu.get("username")) if cu else (t.get("created_by_username") or "")
+
     return {
         "type": "state",
         "ts": now,

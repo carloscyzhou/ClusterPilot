@@ -5,6 +5,7 @@ import smtplib
 import time
 from datetime import datetime
 from email.message import EmailMessage
+from email.utils import formataddr
 from typing import List, Tuple
 
 from app import database as db
@@ -14,28 +15,29 @@ logger = logging.getLogger("clusterpilot.mailer")
 
 def send_email(to_emails: List[str], subject: str, body: str) -> Tuple[bool, str]:
     """Send an email using the admin-configured SMTP settings."""
-    recipients = sorted({e.strip() for e in (to_emails or []) if e and "@" in e})
-    if not recipients:
-        return False, "没有有效的收件人邮箱"
-    cfg = db.get_smtp_config(include_password=True)
-    if not cfg.get("host"):
-        return False, "SMTP 服务器地址未配置"
-
-    msg = EmailMessage()
-    sender = cfg.get("from_email") or cfg.get("username") or "clusterpilot@localhost"
-    msg["From"] = sender
-    msg["To"] = ", ".join(recipients)
-    msg["Subject"] = subject
-    msg.set_content(body)
-
-    host = cfg["host"]
-    port = int(cfg.get("port") or 465)
-    username = cfg.get("username") or ""
-    password = cfg.get("password") or ""
-    use_ssl = bool(cfg.get("use_ssl", True))
-    use_tls = bool(cfg.get("use_tls", False))
-
     try:
+        recipients = sorted({e.strip() for e in (to_emails or []) if e and "@" in e})
+        if not recipients:
+            return False, "没有有效的收件人邮箱"
+        cfg = db.get_smtp_config(include_password=True)
+        if not cfg.get("host"):
+            return False, "SMTP 服务器地址未配置"
+
+        msg = EmailMessage()
+        from_email = (cfg.get("from_email") or cfg.get("username") or "clusterpilot@localhost").strip()
+        from_name = (cfg.get("from_name") or "").strip()
+        msg["From"] = formataddr((from_name, from_email)) if from_name else from_email
+        msg["To"] = ", ".join(recipients)
+        msg["Subject"] = subject
+        msg.set_content(body)
+
+        host = str(cfg["host"]).strip()
+        port = int(cfg.get("port") or 465)
+        username = (cfg.get("username") or "").strip()
+        password = cfg.get("password") or ""
+        use_ssl = bool(cfg.get("use_ssl", True))
+        use_tls = bool(cfg.get("use_tls", False))
+
         if use_ssl:
             with smtplib.SMTP_SSL(host, port, timeout=15) as smtp:
                 if username and password:
