@@ -689,12 +689,12 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 #view-mcp tbody tr {
   height: 46px;
 }
-#view-servers th:nth-child(1), #view-servers td:nth-child(1) { width: 20%; }
+#view-servers th:nth-child(1), #view-servers td:nth-child(1) { width: 19%; }
 #view-servers th:nth-child(2), #view-servers td:nth-child(2) { width: 7%; }
-#view-servers th:nth-child(3), #view-servers td:nth-child(3) { width: 7%; }
-#view-servers th:nth-child(4), #view-servers td:nth-child(4) { width: 7%; }
+#view-servers th:nth-child(3), #view-servers td:nth-child(3) { width: 8%; min-width: 84px; text-overflow: clip; }
+#view-servers th:nth-child(4), #view-servers td:nth-child(4) { width: 8%; min-width: 84px; text-overflow: clip; }
 #view-servers th:nth-child(5), #view-servers td:nth-child(5) { width: 13%; }
-#view-servers th:nth-child(6), #view-servers td:nth-child(6) { width: 15%; }
+#view-servers th:nth-child(6), #view-servers td:nth-child(6) { width: 14%; }
 #view-servers th:nth-child(7), #view-servers td:nth-child(7) { width: 8%; }
 #view-servers th:nth-child(8), #view-servers td:nth-child(8) { width: 23%; min-width: 225px; }
 
