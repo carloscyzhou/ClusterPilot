@@ -1474,8 +1474,6 @@ function applyLoggedInUser(user) {
   roleEl.textContent = user.role === "admin" ? "管理员" : "普通成员";
   roleEl.style.color = user.role === "admin" ? "#c4b5fd" : "#67e8f9";
   document.getElementById("navUsersBtn").style.display = user.role === "admin" ? "flex" : "none";
-  const gOcc = document.getElementById("globalOccCard");
-  if (gOcc) gOcc.style.display = user.role === "admin" ? "block" : "none";
   state.serverSortMode = (user.preferences && user.preferences.server_sort_mode) || "custom";
   updateServerExpirySortHeader();
   hideAuthOverlay();

@@ -828,8 +828,15 @@ def set_user_preferences(user_id: int, updates: Dict[str, Any]) -> Dict[str, Any
     return cur
 
 
-def get_default_occupancy_config() -> Dict[str, Any]:
+def get_default_occupancy_config(user_id: Optional[int] = None) -> Dict[str, Any]:
     with db_session() as conn:
+        if user_id is not None:
+            urow = conn.execute(
+                "SELECT value_json FROM settings WHERE key = ?",
+                (f"user_occ_default:{int(user_id)}",),
+            ).fetchone()
+            if urow:
+                return OccupancyConfig(**_loads(urow["value_json"], {})).model_dump()
         row = conn.execute(
             "SELECT value_json FROM settings WHERE key = 'default_occupancy_config'"
         ).fetchone()
@@ -838,13 +845,14 @@ def get_default_occupancy_config() -> Dict[str, Any]:
         return OccupancyConfig(**_loads(row["value_json"], {})).model_dump()
 
 
-def set_default_occupancy_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def set_default_occupancy_config(cfg: Dict[str, Any], user_id: Optional[int] = None) -> Dict[str, Any]:
     validated = OccupancyConfig(**cfg).model_dump()
+    key = f"user_occ_default:{int(user_id)}" if user_id is not None else "default_occupancy_config"
     with db_session() as conn:
         conn.execute(
-            "INSERT INTO settings (key, value_json) VALUES ('default_occupancy_config', ?) "
+            "INSERT INTO settings (key, value_json) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-            (json.dumps(validated),),
+            (key, json.dumps(validated)),
         )
     return validated
 
@@ -1096,7 +1104,7 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
     now = _now()
     occ_cfg = data.get("occupancy_config")
     if occ_cfg is None:
-        occ_cfg = get_default_occupancy_config()
+        occ_cfg = get_default_occupancy_config(user_id=data.get("owner_user_id"))
     else:
         occ_cfg = OccupancyConfig(**occ_cfg).model_dump()
     if data.get("occupancy_enabled") is not None:

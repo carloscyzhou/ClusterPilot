@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261216c" />
+  <link rel="stylesheet" href="static/styles.css?v=20261216d" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -306,7 +306,7 @@
         <div class="collapse-header" onclick="toggleGlobalOccPanel()">
           <div class="collapse-title-wrap">
             <svg class="collapse-chevron" id="globalOccChevron" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-            <div class="card-title">全局默认占用参数</div>
+            <div class="card-title">默认占用参数</div>
             <span class="collapse-hint" id="globalOccHint">点击展开</span>
           </div>
           <button class="btn btn-primary btn-sm" id="globalOccSaveBtn" style="display:none;" onclick="event.stopPropagation(); saveGlobalOccupancy()">保存全局默认</button>
@@ -1291,6 +1291,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261216c"></script>
+  <script src="static/app.js?v=20261216d"></script>
 </body>
 </html>

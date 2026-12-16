@@ -9,6 +9,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app import __version__
+MCP_TOOLS_VERSION = "2.4.0"
 _NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
@@ -70,9 +71,9 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "release_at": {"type": "number", "description": "可选，服务器到期释放时间戳 (Unix 秒)"},
                 "release_in_minutes": {"type": "integer", "description": "可选，按剩余分钟数设置到期释放时间（例如 1440 表示 24 小时后到期，优先级低于 release_at）"},
                 "release_buffer_minutes": {"type": "integer", "default": 10, "description": "到期前安全缓冲时间(分钟)"},
+                "expiry_reminder_hours": {"type": "array", "items": {"type": "number"}, "description": "可选，到期前邮件倒计时提醒小时数列表，默认 [24]，支持多个如 [72, 24, 6]；传 [] 关闭提醒"},
                 "proxy_id": {"type": "integer", "description": "可选，绑定网络代理 ID（可用 list_proxies 查询）"},
                 "occupancy_enabled": {"type": "boolean", "default": True, "description": "是否启用空闲占用保活"},
-                "tags": {"type": "array", "items": {"type": "string"}},
                 "notes": {"type": "string", "default": ""},
             },
             "required": ["name", "host", "username"],
@@ -97,10 +98,10 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "release_in_minutes": {"type": "integer", "description": "按剩余分钟数设置新的到期释放时间"},
                 "clear_release_at": {"type": "boolean", "default": False, "description": "设为 true 清除到期时间（改为无期限）"},
                 "release_buffer_minutes": {"type": "integer"},
+                "expiry_reminder_hours": {"type": "array", "items": {"type": "number"}, "description": "到期前邮件倒计时提醒小时数列表，如 [48, 24, 2]；传 [] 关闭提醒"},
                 "proxy_id": {"type": "integer", "description": "绑定指定代理 ID"},
                 "clear_proxy": {"type": "boolean", "default": False, "description": "设为 true 改为直连（取消代理）"},
                 "work_dir": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "string"}},
                 "notes": {"type": "string"},
             },
             "required": ["server_id"],
@@ -151,16 +152,16 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "create_task",
-        "description": "创建训练任务，支持自动分配（自动结合 GPU 紧凑装箱、Best-Fit 显存、客机租期与 EASY Backfilling 调度）或手动指定服务器。请尽量根据模型规模与训练脚本传入准确的 gpu_count、min_gpu_mem_mb 和 estimated_duration_minutes；若命令含 --nproc_per_node/--num_gpus 等多卡参数会自动校验并提示。",
+        "description": "【核心算力执行入口】创建并追踪所有计算/训练/渲染/环境安装/数据处理任务。严禁用 run_remote_command 跑任何耗时任务或安装环境，一切计算负载必须通过本工具提交以便进入任务列表追踪进度与算力消耗。auto 模式优先调度自有客机，若所有客机不可用会自动降级调用 Colab；colab 模式默认按 AUTO (H100 -> A100 -> L4 -> G4 -> T4) 从最高性能显卡向下自动掉配，并在任务详情返回实际分配显卡。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "任务名称"},
                 "command": {"type": "string", "description": "启动命令，例如 python3 train.py --epochs 10"},
-                "assign_mode": {"type": "string", "enum": ["auto", "manual", "colab"], "default": "auto", "description": "分配模式：auto(智能调度)、manual(手动指定客机)、colab(按需申请 Google Colab 算力)"},
+                "assign_mode": {"type": "string", "enum": ["auto", "manual", "colab"], "default": "auto", "description": "分配模式：auto(智能调度，优先客机、全不可用时自动降级 Colab)、manual(手动指定客机)、colab(按需申请 Google Colab 算力)"},
                 "server_id": {"type": "integer", "description": "manual 模式必填的目标服务器 ID"},
                 "colab_account_id": {"type": "integer", "description": "colab 模式可选，指定 Google 账号 ID（留空自动选择余额最高的账号）"},
-                "colab_accelerator": {"type": "string", "enum": ["T4", "L4", "A100", "H100", "G4", "V5E1", "V6E1", "NONE"], "default": "T4", "description": "colab 模式 GPU/TPU 规格"},
+                "colab_accelerator": {"type": "string", "enum": ["AUTO", "H100", "A100", "L4", "G4", "T4", "V5E1", "V6E1", "NONE"], "default": "AUTO", "description": "colab 模式 GPU/TPU 规格，默认 AUTO 自动从最高性能显卡向下掉配 (H100->A100->L4->G4->T4)"},
                 "colab_high_mem": {"type": "boolean", "default": False, "description": "colab 模式是否启用高内存机型 (--high-mem)"},
                 "colab_auto_stop_minutes": {"type": "integer", "default": 2, "description": "colab 模式任务完成后空闲自动停机释放的分钟数（默认 2 分钟，0=不自动停机）"},
                 "gpu_count": {"type": "integer", "default": 1},
@@ -237,11 +238,11 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "configure_occupancy",
-        "description": "调整指定服务器的空闲资源占用程序参数（GPU 显存比例、GPU 算力目标、CPU 核心数与占比、内存 MB、空闲等待阈值等）。",
+        "description": "调整指定客机（仅创建人或管理员可改）或当前用户个人默认的空闲保活占用参数（不传 server_id 即修改个人默认占用参数）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "server_id": {"type": "integer"},
+                "server_id": {"type": "integer", "description": "可选，目标客机 ID；省略则修改当前用户新建客机的个人默认占用参数"},
                 "enabled": {"type": "boolean"},
                 "idle_threshold_seconds": {"type": "integer"},
                 "gpu_enabled": {"type": "boolean"},
@@ -253,9 +254,8 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "cpu_util_target": {"type": "integer", "description": "5 ~ 95 (%)"},
                 "memory_mb": {"type": "integer"},
                 "python_path": {"type": "string"},
-                "apply_now": {"type": "boolean", "default": False, "description": "如果占用程序正在运行，是否立即重启应用新参数"},
+                "apply_now": {"type": "boolean", "default": False, "description": "如果占用程序正在运行，是否立即平滑热更新应用新参数"},
             },
-            "required": ["server_id"],
         },
     },
     {
@@ -301,14 +301,14 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "run_remote_command",
-        "description": "在指定客机上执行轻量短命令（如环境检查、文件校验、结果汇总等，上限 60 秒）。不进入训练任务列表，结果直接返回并记入审计日志；长时间训练任务请使用 create_task。",
+        "description": "【仅限只读诊断探查】在指定客机上执行瞬时只读状态检查命令（如 ls/cat/head/tail/nvidia-smi/df/ps/git status，上限 25 秒）。严禁用于执行训练、渲染、编译、环境安装（pip/apt/conda install）或后台任务（nohup/tmux/&），违者会被系统直接拒绝报错！任何计算、渲染、脚本执行或环境配置工作必须使用 create_task 提交。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "server_id": {"type": "integer", "description": "目标客机 ID"},
-                "command": {"type": "string", "description": "要执行的轻量 Shell 命令"},
-                "cwd": {"type": "string", "description": "可选工作目录（默认客机用户主目录）"},
-                "timeout": {"type": "integer", "default": 20, "description": "超时秒数（1~60，默认 20）"},
+                "command": {"type": "string", "description": "只读诊断 Shell 命令（严禁用于训练、渲染、安装依赖或后台任务）"},
+                "cwd": {"type": "string", "description": "可选工作目录"},
+                "timeout": {"type": "integer", "default": 15, "description": "超时秒数（1~25，默认 15）"},
             },
             "required": ["server_id", "command"],
         },
@@ -440,14 +440,48 @@ def _cluster_summary_data() -> Dict[str, Any]:
     }
 
 
+def _check_prohibited_remote_command(cmd: str) -> Optional[str]:
+    """Reject compute workloads, package installs, and background jobs in run_remote_command so agents use create_task."""
+    import re
+    low = cmd.lower()
+    patterns = [
+        (r"\b(nohup|tmux|screen|disown|setsid)\b", "后台驻留命令 (nohup/tmux/screen)"),
+        (r"(^|[^&])&\s*($|[;#])", "后台运行符 (&)"),
+        (r"\b(torchrun|deepspeed|accelerate\s+launch|srun|mpirun)\b", "分布式训练启动器"),
+        (r"\b(blender)\b.*(-b|--background|-P|--python)", "Blender 渲染/建模任务"),
+        (r"\b(pip|pip3|uv\s+pip|conda|mamba)\s+install\b", "Python 依赖包安装"),
+        (r"\b(apt|apt-get|yum|dnf)\s+(install|upgrade)\b", "系统软件包安装"),
+        (r"\b(cmake\s+--build|make\s+-j|cargo\s+build|nvcc)\b", "编译构建任务"),
+        (r"\bpython3?\b.*\b(train|finetune|eval|infer|render|benchmark)[A-Za-z0-9_.-]*\.py\b", "Python 训练/推理/渲染脚本"),
+    ]
+    for pat, reason in patterns:
+        if re.search(pat, low):
+            return (
+                f"禁止通过 run_remote_command 执行【{reason}】（会导致平台无法在任务列表中追踪进度、日志与算力消耗）。"
+                "请立即改用 create_task 提交该任务，随后用 get_task_detail / get_task_logs 查看执行状态与输出！"
+            )
+    return None
+
+
 def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     act = actor or {"user_id": None, "username": "mcp", "source": "mcp", "mcp_key_name": ""}
+    act_uid = int(act["user_id"]) if act.get("user_id") else None
+    act_user = db.get_user(act_uid) if act_uid else None
+    is_admin = bool(not act_user or act_user.get("role") == "admin")
 
     if name == "get_cluster_summary":
-        return _cluster_summary_data()
+        if is_admin:
+            return _cluster_summary_data()
+        from app.ws_manager import build_live_snapshot, filter_snapshot_for_user
+        return filter_snapshot_for_user(build_live_snapshot(), act_user)["summary"]
 
     if name == "list_servers":
-        return {"servers": db.list_servers()}
+        srvs = db.list_servers()
+        if not is_admin and act_user:
+            vis = db.get_visible_server_ids_for_user(act_user)
+            if vis is not None:
+                srvs = [s for s in srvs if int(s["id"]) in vis]
+        return {"servers": srvs}
 
     if name == "get_server_status":
         sid = int(args["server_id"])
@@ -468,9 +502,12 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         if not payload.get("release_at") and payload.get("release_in_minutes"):
             payload["release_at"] = _time.time() + max(0, int(payload["release_in_minutes"])) * 60
         if "occupancy_enabled" in payload:
-            base_occ = db.get_default_occupancy_config()
+            base_occ = db.get_default_occupancy_config(user_id=act_uid)
             base_occ["enabled"] = bool(payload["occupancy_enabled"])
             payload["occupancy_config"] = base_occ
+        if act_user:
+            payload["owner_user_id"] = int(act_user["id"])
+            payload["owner_username"] = act_user["username"]
         created = db.create_server(payload)
         audit_actor(
             act,
@@ -488,6 +525,8 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         existing = db.get_server(sid)
         if not existing:
             return {"ok": False, "error": f"服务器 {sid} 不存在"}
+        if act_user and not db.can_manage_server(act_user, existing):
+            return {"ok": False, "error": "仅管理员或该算力创建人可修改此节点"}
         updates = {k: v for k, v in args.items() if k != "server_id" and v is not None}
         if not updates.get("release_at") and updates.get("release_in_minutes") is not None:
             mins = int(updates.pop("release_in_minutes"))
@@ -516,6 +555,10 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
     if name == "remove_server":
         sid = int(args["server_id"])
         existing = db.get_server(sid)
+        if not existing:
+            return {"ok": False, "server_id": sid, "error": f"服务器 {sid} 不存在"}
+        if act_user and not db.can_manage_server(act_user, existing):
+            return {"ok": False, "server_id": sid, "error": "仅管理员或该算力创建人可删除此节点"}
         ssh_manager.close_server(sid)
         deleted = db.delete_server(sid)
         if deleted:
@@ -533,6 +576,8 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             status=args.get("status"),
             server_id=args.get("server_id"),
         )
+        if not is_admin and act_uid:
+            tasks = [t for t in tasks if int(t.get("created_by_user_id") or 0) == act_uid]
         return {"tasks": tasks}
 
     if name == "get_task_detail":
@@ -665,10 +710,21 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         return {"ok": ok, "logs": logs}
 
     if name == "configure_occupancy":
-        sid = int(args["server_id"])
+        raw_sid = args.get("server_id")
+        if raw_sid is None or str(raw_sid).strip() == "":
+            merged = dict(db.get_default_occupancy_config(user_id=act_uid) or {})
+            for k in OccupancyConfig.model_fields:
+                if k in args and args[k] is not None:
+                    merged[k] = args[k]
+            validated = db.set_default_occupancy_config(merged, user_id=act_uid)
+            audit_actor(act, "occupancy.update_defaults", target_type="settings", target_name="user_default_occupancy", detail=f"enabled={validated['enabled']}")
+            return {"ok": True, "message": "个人默认占用参数已更新", "occupancy_config": validated}
+        sid = int(raw_sid)
         server = db.get_server(sid, include_password=True)
         if not server:
             raise ValueError(f"服务器 {sid} 不存在")
+        if act_user and not db.can_manage_server(act_user, server):
+            return {"ok": False, "error": "仅管理员或该算力创建人可配置空闲保活占用"}
         merged = dict(server.get("occupancy_config") or {})
         for k in OccupancyConfig.model_fields:
             if k in args and args[k] is not None:
@@ -695,6 +751,8 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         server = db.get_server(sid, include_password=True)
         if not server:
             raise ValueError(f"服务器 {sid} 不存在")
+        if act_user and not db.can_manage_server(act_user, server):
+            return {"ok": False, "error": "仅管理员或该算力创建人可控制空闲保活占用"}
         if action == "logs":
             return {"ok": True, "logs": get_occupier_logs(server)}
         if action == "deploy":
@@ -837,10 +895,17 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         command = str(args.get("command") or "").strip()
         if not command:
             return {"ok": False, "error": "command 不能为空"}
+        violation = _check_prohibited_remote_command(command)
+        if violation:
+            return {"ok": False, "error": violation, "required_tool": "create_task"}
         server = db.get_server(server_id, include_password=True)
         if not server:
             return {"ok": False, "error": f"服务器 {server_id} 不存在"}
-        timeout = max(1, min(60, int(args.get("timeout") or 20)))
+        if not is_admin and act_user:
+            vis = db.get_visible_server_ids_for_user(act_user)
+            if vis is not None and server_id not in vis:
+                return {"ok": False, "error": "无权访问该算力节点"}
+        timeout = max(1, min(25, int(args.get("timeout") or 15)))
         cwd = str(args.get("cwd") or "").strip()
         exec_cmd = f"cd {shlex.quote(cwd)} && {command}" if cwd else command
         code, out, err = ssh_manager.exec_command(server, exec_cmd, timeout=timeout)
@@ -865,6 +930,10 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
 
     if name == "list_colab_accounts":
         accounts = db.list_colab_accounts()
+        if not is_admin and act_user:
+            vis = db.get_visible_colab_account_ids_for_user(act_user)
+            if vis is not None:
+                accounts = [a for a in accounts if int(a["id"]) in vis]
         return {
             "accounts": accounts,
             "total_balance_cu": round(sum(float(a.get("current_balance") or 0.0) for a in accounts), 2),
@@ -1021,8 +1090,15 @@ def handle_mcp_message(
                 },
                 "serverInfo": {
                     "name": "clusterpilot-mcp",
-                    "version": __version__,
+                    "version": MCP_TOOLS_VERSION,
                 },
+                "instructions": (
+                    "ClusterPilot MCP 使用规范：\n"
+                    "1. 任何训练、推理、渲染、环境安装（pip/conda/apt install）、编译构建或耗时脚本必须使用 create_task 提交，"
+                    "以便平台在任务列表中追踪状态、日志与算力消耗（CU）。\n"
+                    "2. run_remote_command 仅允许 ≤25 秒的只读诊断探查（如 ls/cat/nvidia-smi/df/ps），严禁执行计算任务或后台进程。\n"
+                    "3. 查看任务产物请直接使用 list_task_files 与 read_remote_file，无需创建额外的读取任务。"
+                ),
             }
         )
 
@@ -1039,15 +1115,17 @@ def handle_mcp_message(
             data = _execute_tool(tool_name, tool_args, actor=actor)
             actor_key = (
                 str((actor or {}).get("mcp_key_id") or (actor or {}).get("user_id") or "anon"),
-                __version__,
+                MCP_TOOLS_VERSION,
             )
             notice_text = None
             if actor_key not in _NOTIFIED_MCP_ACTORS:
                 _NOTIFIED_MCP_ACTORS.add(actor_key)
                 notice_text = (
-                    f"[系统通知] ClusterPilot MCP 工具已更新（当前版本 v{__version__}："
-                    "新增资源组管理、用户/资源组权限隔离、客机到期倒计时提醒、创建人管理及队列排序等能力），"
-                    "请刷新 MCP 工具列表以使用最新工具。"
+                    f"[系统通知] ClusterPilot MCP 工具已更新至 v{MCP_TOOLS_VERSION}："
+                    "1) 所有计算/训练/渲染/环境安装必须使用 create_task（run_remote_command 现仅允许 ≤25s 只读诊断，违禁命令会直接拦截）；"
+                    "2) Colab 默认按 AUTO (H100->A100->L4->G4->T4) 自动择优降级并同步实测显卡型号；"
+                    "3) configure_occupancy 支持不传 server_id 修改个人默认占用参数；"
+                    "请刷新 MCP 工具列表以加载最新 schema。"
                 )
                 if isinstance(data, dict):
                     data = {"_mcp_update_notice": notice_text, **data}

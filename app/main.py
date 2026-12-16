@@ -571,8 +571,8 @@ def cluster_summary(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[st
 
 
 @api_router.get("/api/settings/occupancy")
-def get_global_occupancy(_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return db.get_default_occupancy_config()
+def get_global_occupancy(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return db.get_default_occupancy_config(user_id=int(user["id"]))
 
 
 @api_router.put("/api/settings/occupancy")
@@ -580,9 +580,9 @@ def get_global_occupancy(_user: Dict[str, Any] = Depends(get_current_user)) -> D
 def update_global_occupancy(
     cfg: OccupancyConfig,
     request: Request,
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    res = db.set_default_occupancy_config(cfg.model_dump())
+    res = db.set_default_occupancy_config(cfg.model_dump(), user_id=int(user["id"]))
     audit_web(
         user,
         "occupancy.update_defaults",
