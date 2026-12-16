@@ -65,7 +65,7 @@ def build_cluster_snapshot() -> Dict[str, Any]:
 
     for t in tasks:
         srv = servers_by_id.get(t["assigned_server_id"]) or servers_by_id.get(t["server_id"])
-        t["server_name"] = srv["name"] if srv else ""
+        t["server_name"] = srv["name"] if srv else (t.get("assigned_server_name") or "")
         t["server_release_at"] = srv.get("release_at") if srv else None
         deadline_risk = False
         if srv and srv.get("release_at") and t["status"] in ("running", "paused"):

@@ -3225,6 +3225,7 @@ function renderDashboard() {
   const grid = document.getElementById("dashboardServers");
   const provFilter = state.dashboardProviderFilter || "all";
   const visibleServers = sortServersForUser(scopedServers).filter((srv) => {
+    if (srv.provider === "colab" && !srv.colab_endpoint) return false;
     if (provFilter === "ssh" && (srv.provider || "ssh") === "colab") return false;
     if (provFilter === "colab" && srv.provider !== "colab") return false;
     return true;
@@ -3249,8 +3250,20 @@ function renderDashboard() {
         ? `<span class="badge badge-running card-status-pill">任务：运行中</span>`
         : `<span class="badge badge-stopped card-status-pill">任务：空闲</span>`;
 
+      const isColab = srv.provider === "colab";
+      const canManageSrv = !!(state.user && (state.user.role === "admin" || srv.owner_user_id === state.user.id));
+      const colabEmail = srv.colab_account_email || ((state.colabAccounts || []).find((a) => Number(a.id) === Number(srv.colab_account_id)) || {}).email || "";
+      const subAddrHtml = isColab
+        ? `Google 账号: ${esc(colabEmail || "-")}${srv.owner_display_name || srv.owner_username ? ` · ${esc(srv.owner_display_name || srv.owner_username)}` : ""}`
+        : `${esc(srv.username)}@${esc(srv.host)}:${srv.port}`;
+      const topRightMetaHtml = isColab
+        ? `<span class="mono" style="color:var(--text-muted);font-size:12px;">${Number(srv.colab_auto_stop_minutes || 0) > 0 ? `空闲 ${srv.colab_auto_stop_minutes}m 释放` : "手动释放"}</span>`
+        : releaseBadgeHtml(srv);
+
       const occEnabled = !srv.occupancy_config || srv.occupancy_config.enabled !== false;
-      const occPill = !isOnline
+      const occPill = isColab
+        ? `<span class="badge badge-paused card-status-pill">Colab · ${esc(srv.colab_accelerator || "GPU")}</span>`
+        : !isOnline
         ? `<span class="badge badge-stopped card-status-pill">保活：离线</span>`
         : !occEnabled
         ? `<span class="badge badge-stopped card-status-pill">保活：已关闭</span>`
@@ -3263,23 +3276,27 @@ function renderDashboard() {
       const envErrBadge = srv.env_status === "failed"
         ? envBadgeHtml(srv)
         : "";
+      const colabReleaseBtn = isColab && canManageSrv
+        ? `<button class="btn btn-xs btn-warning" onclick="event.stopPropagation();stopColabServer(${srv.id}, '${esc(srv.name)}')">释放</button>`
+        : "";
 
       if (!isOnline) {
         return `
         <div class="card server-card-clickable" style="margin-bottom:0;" onclick="openServerDetail(${srv.id})">
           <div class="card-header" style="margin-bottom:8px;">
             <div>
-              <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)} ${releaseBadgeHtml(srv)}</div>
-              <div style="font-size:12px;color:var(--text-muted);" class="mono">${esc(srv.username)}@${esc(srv.host)}:${srv.port}</div>
+              <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)} ${topRightMetaHtml}</div>
+              <div style="font-size:12px;color:var(--text-muted);" class="mono">${subAddrHtml}</div>
             </div>
           </div>
           <div class="card-tags-row">
             ${taskPill}
             ${occPill}
             ${envErrBadge}
+            ${colabReleaseBtn}
           </div>
           <div class="offline-panel">
-            <div>客机已离线，不显示过期监控数据</div>
+            <div>${isColab ? "正在连接 Colab 实例..." : "客机已离线，不显示过期监控数据"}</div>
             ${srv.last_error ? `<div style="margin-top:6px;font-size:12px;color:#f87171;">${esc(srv.last_error)}</div>` : ""}
           </div>
         </div>`;
@@ -3296,8 +3313,8 @@ function renderDashboard() {
       <div class="card server-card-clickable" style="margin-bottom:0;" onclick="openServerDetail(${srv.id})">
         <div class="card-header" style="margin-bottom:8px;">
           <div>
-            <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)} ${releaseBadgeHtml(srv)}</div>
-            <div style="font-size:12px;color:var(--text-muted);" class="mono">${esc(srv.username)}@${esc(srv.host)}:${srv.port}</div>
+            <div class="card-title">${esc(srv.name)} ${badgeHtml(srv.status)} ${topRightMetaHtml}</div>
+            <div style="font-size:12px;color:var(--text-muted);" class="mono">${subAddrHtml}</div>
           </div>
         </div>
         <div class="card-tags-row">
@@ -3305,6 +3322,7 @@ function renderDashboard() {
           ${occPill}
           ${envErrBadge}
           <button class="btn btn-xs" onclick="openWebSsh(${srv.id}, event)">SSH</button>
+          ${colabReleaseBtn}
         </div>
         <div class="meter-row">
           <div class="meter-head"><span>CPU (${m.cpu_cores || "-"} 核, Load ${(m.load_avg || [0])[0]})</span><strong>${cpu}%</strong></div>
@@ -5299,7 +5317,7 @@ function renderColabModalContent() {
       const synced = a.last_synced_at ? fmtTime(a.last_synced_at) : "-";
       const balColor = Number(a.current_balance || 0) > 10 ? "#34d399" : Number(a.current_balance || 0) > 0 ? "#fbbf24" : "var(--text-muted)";
       const isExpanded = state.expandedColabAccounts.has(a.id);
-      const insts = (state.servers || []).filter((s) => s.provider === "colab" && Number(s.colab_account_id) === Number(a.id));
+      const insts = (state.servers || []).filter((s) => s.provider === "colab" && s.colab_endpoint && Number(s.colab_account_id) === Number(a.id));
 
       let subRowHtml = "";
       if (isExpanded) {
@@ -5308,6 +5326,7 @@ function renderColabModalContent() {
               .map((s) => {
                 const gpus = (s.last_metrics && s.last_metrics.gpus) || [];
                 const gpuLabel = gpus.length ? formatGpuModelSummary(gpus) : (s.colab_accelerator || "Colab");
+                const canRel = !!(state.user && (state.user.role === "admin" || s.owner_user_id === state.user.id));
                 return `
                 <div class="colab-inst-item">
                   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -5317,12 +5336,9 @@ function renderColabModalContent() {
                     <span class="mono" style="font-size:12px;color:var(--text-muted);">${s.active_tasks || 0} 个运行中</span>
                   </div>
                   <div class="action-row">
-                    ${s.colab_endpoint
-                      ? `<button type="button" class="btn btn-xs btn-warning" onclick="stopColabServer(${s.id}, '${esc(s.name)}')">停机</button>`
-                      : `<button type="button" class="btn btn-xs btn-success" onclick="startColabServer(${s.id}, '${esc(s.name)}')">开机</button>`}
                     <button type="button" class="btn btn-xs btn-primary" onclick="openServerDetail(${s.id})">详情</button>
                     <button type="button" class="btn btn-xs" onclick="openWebSsh(${s.id})">SSH</button>
-                    <button type="button" class="btn btn-xs btn-danger" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删除</button>
+                    ${canRel ? `<button type="button" class="btn btn-xs btn-warning" onclick="stopColabServer(${s.id}, '${esc(s.name)}')">释放</button>` : ""}
                   </div>
                 </div>`;
               })

@@ -1170,7 +1170,7 @@ def list_tasks(
         u = users_by_id.get(int(t.get("created_by_user_id") or 0))
         t["created_by_display_name"] = (u.get("display_name") or u.get("username")) if u else (t.get("created_by_username") or "")
         srv = servers_by_id.get(t["assigned_server_id"]) or servers_by_id.get(t["server_id"])
-        t["server_name"] = srv["name"] if srv else ""
+        t["server_name"] = srv["name"] if srv else (t.get("assigned_server_name") or "")
         t["server_release_at"] = srv.get("release_at") if srv else None
         deadline_risk = False
         if srv and srv.get("release_at") and t["status"] in ("running", "paused"):
@@ -1854,7 +1854,9 @@ async def stop_colab_server_api(
 
     srv = db.get_server(server_id, include_password=True)
     if not srv or srv.get("provider") != "colab":
-        raise HTTPException(status_code=404, detail="非 Colab 客机或不存在")
+        raise HTTPException(status_code=404, detail="非 Colab 实例或不存在")
+    if not db.can_manage_server(user, srv):
+        raise HTTPException(status_code=403, detail="仅管理员或该任务/实例创建人可释放此 Colab 实例")
     ep = (srv.get("colab_endpoint") or "").strip()
     acc = db.get_colab_account(int(srv["colab_account_id"]), include_secrets=True) if srv.get("colab_account_id") else None
     if ep and acc:
@@ -1863,16 +1865,10 @@ async def stop_colab_server_api(
         except Exception as exc:
             logger.warning("Colab unassign warning for %s: %s", srv["name"], exc)
     ssh_manager.close_server(server_id)
-    updated = db.update_server(server_id, {
-        "status": "offline",
-        "colab_endpoint": "",
-        "colab_runtime_url": "",
-        "colab_runtime_token": "",
-        "last_error": "Colab 实例已手动停机释放",
-    })
+    db.delete_server(server_id)
     audit_web(user, "colab.stop", target_type="server", target_id=server_id, target_name=srv["name"], request=request)
     ws_manager.schedule_broadcast()
-    return {"ok": True, "server": updated}
+    return {"ok": True, "deleted_id": server_id}
 
 
 @api_router.post("/api/servers/{server_id}/colab/start")

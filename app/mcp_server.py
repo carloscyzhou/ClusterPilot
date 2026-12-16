@@ -9,7 +9,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app import __version__
-MCP_TOOLS_VERSION = "2.4.0"
+MCP_TOOLS_VERSION = "2.5.0"
 _NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
@@ -329,23 +329,12 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
     },
     {
-        "name": "start_colab_server",
-        "description": "重新开机拉起一台已停机的 Google Colab 算力实例。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "server_id": {"type": "integer", "description": "Colab 客机 ID"},
-            },
-            "required": ["server_id"],
-        },
-    },
-    {
         "name": "stop_colab_server",
-        "description": "停机并释放一台 Google Colab 算力实例，立即停止扣除 Compute Units。",
+        "description": "停机释放运行中的 Google Colab 算力实例并自动从实例列表清理（立即停止扣除 Compute Units，历史任务仍保留实例名称记录）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "server_id": {"type": "integer", "description": "Colab 客机 ID"},
+                "server_id": {"type": "integer", "description": "Colab 算力实例 ID"},
             },
             "required": ["server_id"],
         },
@@ -968,41 +957,16 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
                 results.append({"id": acc["id"], "email": acc["email"], "error": str(exc)})
         return {"ok": True, "accounts": results}
 
-    if name == "start_colab_server":
-        import time as _time
-        from app.colab_manager import assign_colab_runtime
-
-        sid = int(args["server_id"])
-        srv = db.get_server(sid, include_password=True)
-        if not srv or srv.get("provider") != "colab":
-            return {"ok": False, "error": f"服务器 {sid} 不存在或不是 Colab 实例"}
-        acc = db.get_colab_account(int(srv["colab_account_id"]), include_secrets=True) if srv.get("colab_account_id") else None
-        if not acc:
-            return {"ok": False, "error": "关联的 Google 账号不存在"}
-        def _persist_cb(aid: int, tok: str, exp: float):
-            db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
-        try:
-            rt = assign_colab_runtime(acc, srv.get("colab_accelerator") or "T4", bool(srv.get("colab_high_mem")), persist_cb=_persist_cb)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        updated = db.update_server(sid, {
-            "colab_endpoint": rt["endpoint"],
-            "colab_runtime_url": rt["proxy_url"],
-            "colab_runtime_token": rt["proxy_token"],
-            "colab_token_expires_at": rt["proxy_token_expires_at"],
-            "idle_since": _time.time(),
-            "last_error": "",
-        })
-        audit_actor(act, "colab.start", target_type="server", target_id=sid, target_name=srv["name"])
-        return {"ok": True, "server": updated}
-
     if name == "stop_colab_server":
-        from app.colab_manager import unassign_colab_runtime
+        from app.colab_manager import fetch_account_ccu, unassign_colab_runtime
+        import time as _time
 
         sid = int(args["server_id"])
         srv = db.get_server(sid, include_password=True)
         if not srv or srv.get("provider") != "colab":
             return {"ok": False, "error": f"服务器 {sid} 不存在或不是 Colab 实例"}
+        if act_user and not db.can_manage_server(act_user, srv):
+            return {"ok": False, "error": "仅管理员或该实例创建人可释放此 Colab 实例"}
         ep = (srv.get("colab_endpoint") or "").strip()
         acc = db.get_colab_account(int(srv["colab_account_id"]), include_secrets=True) if srv.get("colab_account_id") else None
         if ep and acc:
@@ -1010,18 +974,14 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
                 db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
             try:
                 unassign_colab_runtime(acc, ep, persist_cb=_persist_cb)
+                ccu = fetch_account_ccu(acc, persist_cb=_persist_cb)
+                db.update_colab_account(int(acc["id"]), {**ccu, "last_synced_at": _time.time(), "last_error": ""})
             except Exception:
                 pass
         ssh_manager.close_server(sid)
-        db.update_server(sid, {
-            "status": "offline",
-            "colab_endpoint": "",
-            "colab_runtime_url": "",
-            "colab_runtime_token": "",
-            "last_error": "已通过 MCP 停机释放",
-        })
+        db.delete_server(sid)
         audit_actor(act, "colab.stop", target_type="server", target_id=sid, target_name=srv["name"])
-        return {"ok": True, "message": f"已停机释放 Colab 实例 {srv['name']}"}
+        return {"ok": True, "message": f"已停机释放并清理 Colab 实例 {srv['name']}"}
 
     if name == "list_resource_groups":
         groups = db.list_resource_groups()
@@ -1122,10 +1082,10 @@ def handle_mcp_message(
                 _NOTIFIED_MCP_ACTORS.add(actor_key)
                 notice_text = (
                     f"[系统通知] ClusterPilot MCP 工具已更新至 v{MCP_TOOLS_VERSION}："
-                    "1) 所有计算/训练/渲染/环境安装必须使用 create_task（run_remote_command 现仅允许 ≤25s 只读诊断，违禁命令会直接拦截）；"
-                    "2) Colab 默认按 AUTO (H100->A100->L4->G4->T4) 自动择优降级并同步实测显卡型号；"
-                    "3) configure_occupancy 支持不传 server_id 修改个人默认占用参数；"
-                    "请刷新 MCP 工具列表以加载最新 schema。"
+                    "1) 已释放的临时 Colab 实例现会自动清理（移除过时的 start_colab_server 工具，按需拉起请直接调用 create_task）；"
+                    "2) 所有计算/训练/渲染/环境安装必须使用 create_task（run_remote_command 仅限 ≤25s 只读诊断）；"
+                    "3) Colab 默认按 AUTO (H100->A100->L4->G4->T4) 自动掉配并同步实测显卡；"
+                    "请刷新 MCP 工具列表以加载最新定义。"
                 )
                 if isinstance(data, dict):
                     data = {"_mcp_update_notice": notice_text, **data}

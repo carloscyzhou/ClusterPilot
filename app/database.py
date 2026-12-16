@@ -294,6 +294,23 @@ def init_db() -> None:
         _ensure_column(conn, "tasks", "colab_auto_stop_minutes", "INTEGER NOT NULL DEFAULT 15")
         _ensure_column(conn, "tasks", "queue_order", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "tasks", "consumed_cu", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "tasks", "assigned_server_name", "TEXT NOT NULL DEFAULT ''")
+
+        # Backfill assigned_server_name on historical tasks and purge dead released Colab VMs
+        conn.execute(
+            """
+            UPDATE tasks
+            SET assigned_server_name = COALESCE(
+                (SELECT s.name FROM servers s WHERE s.id = COALESCE(tasks.assigned_server_id, tasks.server_id)),
+                ''
+            )
+            WHERE (assigned_server_name IS NULL OR assigned_server_name = '')
+              AND (assigned_server_id IS NOT NULL OR server_id IS NOT NULL)
+            """
+        )
+        conn.execute(
+            "DELETE FROM servers WHERE provider = 'colab' AND (colab_endpoint IS NULL OR TRIM(colab_endpoint) = '')"
+        )
 
         # Recover any servers left in 'checking' state across server restarts
         conn.execute("UPDATE servers SET env_status = 'pending' WHERE env_status = 'checking'")
@@ -335,10 +352,16 @@ def _user_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
+def _colab_emails_map_conn(conn: sqlite3.Connection) -> Dict[int, str]:
+    rows = conn.execute("SELECT id, email FROM colab_accounts").fetchall()
+    return {int(r["id"]): str(r["email"] or "") for r in rows}
+
+
 def _server_row_to_dict(
     row: sqlite3.Row,
     include_password: bool = False,
     proxies_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+    colab_emails_by_id: Optional[Dict[int, str]] = None,
 ) -> Dict[str, Any]:
     occ_cfg = OccupancyConfig(**_loads(row["occupancy_config_json"], {})).model_dump()
     release_at = row["release_at"]
@@ -405,6 +428,11 @@ def _server_row_to_dict(
         "has_ssh_passphrase": bool(row["ssh_key_passphrase_enc"]) if "ssh_key_passphrase_enc" in keys else False,
         "provider": (row["provider"] if "provider" in keys and row["provider"] else "ssh"),
         "colab_account_id": row["colab_account_id"] if "colab_account_id" in keys else None,
+        "colab_account_email": (
+            colab_emails_by_id.get(int(row["colab_account_id"]), "")
+            if (colab_emails_by_id and "colab_account_id" in keys and row["colab_account_id"] is not None)
+            else ""
+        ),
         "colab_endpoint": row["colab_endpoint"] if "colab_endpoint" in keys else "",
         "colab_accelerator": row["colab_accelerator"] if "colab_accelerator" in keys else "",
         "colab_high_mem": bool(row["colab_high_mem"]) if "colab_high_mem" in keys else False,
@@ -441,6 +469,7 @@ def _task_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "assign_mode": row["assign_mode"],
         "server_id": row["server_id"],
         "assigned_server_id": row["assigned_server_id"],
+        "assigned_server_name": row["assigned_server_name"] if "assigned_server_name" in keys else "",
         "colab_account_id": row["colab_account_id"] if "colab_account_id" in keys else None,
         "colab_accelerator": row["colab_accelerator"] if "colab_accelerator" in keys else "",
         "colab_high_mem": bool(row["colab_high_mem"]) if "colab_high_mem" in keys else False,
@@ -1177,15 +1206,17 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
         )
         server_id = cur.lastrowid
         pmap = _proxies_map_conn(conn)
+        cmap = _colab_emails_map_conn(conn)
         row = conn.execute("SELECT * FROM servers WHERE id = ?", (server_id,)).fetchone()
-        return _server_row_to_dict(row, proxies_by_id=pmap)
+        return _server_row_to_dict(row, proxies_by_id=pmap, colab_emails_by_id=cmap)
 
 
 def list_servers(include_password: bool = False) -> List[Dict[str, Any]]:
     with db_session() as conn:
         pmap = _proxies_map_conn(conn)
+        cmap = _colab_emails_map_conn(conn)
         rows = conn.execute("SELECT * FROM servers ORDER BY sort_order ASC, id ASC").fetchall()
-        return [_server_row_to_dict(r, include_password=include_password, proxies_by_id=pmap) for r in rows]
+        return [_server_row_to_dict(r, include_password=include_password, proxies_by_id=pmap, colab_emails_by_id=cmap) for r in rows]
 
 
 def reorder_servers(server_ids: List[int]) -> List[Dict[str, Any]]:
@@ -1197,8 +1228,9 @@ def reorder_servers(server_ids: List[int]) -> List[Dict[str, Any]]:
                 (idx, now, int(sid)),
             )
         pmap = _proxies_map_conn(conn)
+        cmap = _colab_emails_map_conn(conn)
         rows = conn.execute("SELECT * FROM servers ORDER BY sort_order ASC, id ASC").fetchall()
-        return [_server_row_to_dict(r, proxies_by_id=pmap) for r in rows]
+        return [_server_row_to_dict(r, proxies_by_id=pmap, colab_emails_by_id=cmap) for r in rows]
 
 
 def get_server(server_id: int, include_password: bool = False) -> Optional[Dict[str, Any]]:
@@ -1207,7 +1239,8 @@ def get_server(server_id: int, include_password: bool = False) -> Optional[Dict[
         if not row:
             return None
         pmap = _proxies_map_conn(conn)
-        return _server_row_to_dict(row, include_password=include_password, proxies_by_id=pmap)
+        cmap = _colab_emails_map_conn(conn)
+        return _server_row_to_dict(row, include_password=include_password, proxies_by_id=pmap, colab_emails_by_id=cmap)
 
 
 def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1330,6 +1363,12 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
 
 def delete_server(server_id: int) -> bool:
     with db_session() as conn:
+        row = conn.execute("SELECT name FROM servers WHERE id = ?", (server_id,)).fetchone()
+        if row and row["name"]:
+            conn.execute(
+                "UPDATE tasks SET assigned_server_name = ? WHERE (assigned_server_id = ? OR server_id = ?) AND (assigned_server_name IS NULL OR assigned_server_name = '')",
+                (str(row["name"]), int(server_id), int(server_id)),
+            )
         cur = conn.execute("DELETE FROM servers WHERE id = ?", (server_id,))
         return cur.rowcount > 0
 
@@ -1457,6 +1496,7 @@ def update_task(task_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any
         "assign_mode",
         "server_id",
         "assigned_server_id",
+        "assigned_server_name",
         "gpu_count",
         "min_gpu_mem_mb",
         "gpu_indices",
@@ -1799,7 +1839,16 @@ def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
                 f"SELECT id FROM servers WHERE provider = 'colab' AND colab_account_id IN ({ph})",
                 tuple(int(x) for x in vis_colabs),
             ).fetchall()
-    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped} | {int(r["id"]) for r in colab_srvs}
+        task_colab_srvs = conn.execute(
+            """
+            SELECT DISTINCT s.id AS id
+            FROM servers s
+            JOIN tasks t ON (t.assigned_server_id = s.id OR t.server_id = s.id)
+            WHERE s.provider = 'colab' AND t.created_by_user_id = ?
+            """,
+            (uid,),
+        ).fetchall()
+    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped} | {int(r["id"]) for r in colab_srvs} | {int(r["id"]) for r in task_colab_srvs}
 
 
 def get_visible_colab_account_ids_for_user(user: Dict[str, Any]) -> Optional[set]:

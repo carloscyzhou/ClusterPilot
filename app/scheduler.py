@@ -433,6 +433,7 @@ def launch_task(task: Dict[str, Any], server: Dict[str, Any], gpu_ids: List[int]
         {
             "status": "uploading",
             "assigned_server_id": sid,
+            "assigned_server_name": str(server.get("name") or ""),
             "allocated_gpus": allocated_str,
             "error_message": "",
             "exit_code": None,
@@ -686,10 +687,17 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
                 _sync_task_actual_colab_accel(task, spec, raw_spec)
                 return s, ""
 
-    # 2. Pick Google Colab account (explicit or highest remaining Compute Units)
+    # 2. Pick Google Colab account (explicit or highest remaining Compute Units among creator's visible accounts)
     accounts = db.list_colab_accounts(include_secrets=True)
+    creator_uid = task.get("created_by_user_id")
+    if creator_uid:
+        creator_u = db.get_user(int(creator_uid))
+        if creator_u and creator_u.get("role") != "admin":
+            vis_cids = db.get_visible_colab_account_ids_for_user(creator_u)
+            if vis_cids is not None:
+                accounts = [a for a in accounts if int(a["id"]) in vis_cids]
     if not accounts:
-        return None, "不可满足：未绑定 Google Colab 账号，请先在「算力管理」下方绑定"
+        return None, "不可满足：当前账号权限下无可用的 Google Colab 账号，请在「算力管理」绑定或联系管理员分配资源组"
     if req_acc_id:
         acc = db.get_colab_account(int(req_acc_id), include_secrets=True)
         if not acc:
@@ -995,9 +1003,10 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
     """Poll one server's system metrics, update running tasks, and reconcile idle occupancy."""
     sid = int(server["id"])
     if str(server.get("provider") or "ssh").lower() == "colab" and not (server.get("colab_endpoint") or "").strip():
-        if server.get("status") != "offline" or (server.get("last_error") or "") != "Colab 实例已停机（按需点击开机）":
-            db.update_server(sid, {"status": "offline", "last_error": "Colab 实例已停机（按需点击开机）"})
-        return db.get_server(sid) or server
+        if len(db.list_active_tasks_on_server(sid)) == 0:
+            ssh_manager.close_server(sid)
+            db.delete_server(sid)
+        return server
     try:
         try:
             metrics = ssh_manager.probe_system_metrics(server)
@@ -1138,14 +1147,9 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
                                     unassign_colab_runtime(acc, ep, persist_cb=_persist_acc)
                                     _sync_colab_account_ccu(acc)
                                     ssh_manager.close_server(sid)
-                                    db.update_server(sid, {
-                                        "status": "offline",
-                                        "colab_endpoint": "",
-                                        "colab_runtime_url": "",
-                                        "colab_runtime_token": "",
-                                        "last_error": f"空闲超过 {auto_stop_min} 分钟已自动停机省算力",
-                                    })
-                                    logger.info("Auto-stopped idle Colab server %s after %sm", fresh_server.get("name"), auto_stop_min)
+                                    db.delete_server(sid)
+                                    logger.info("Auto-stopped and cleaned up idle Colab server %s after %sm", fresh_server.get("name"), auto_stop_min)
+                                    return fresh_server
                 else:
                     reconcile_server_occupancy(fresh_server)
         except Exception as sub_exc:
