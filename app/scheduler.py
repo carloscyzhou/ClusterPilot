@@ -615,6 +615,46 @@ def _compute_head_reservation(
 
 
 COLAB_GPU_TIERS = ["H100", "A100", "L4", "G4", "T4"]
+COLAB_TIER_HOURLY_CU = {"H100": 22.5, "A100": 11.8, "L4": 4.5, "G4": 2.2, "T4": 1.7, "V5E1": 2.1, "V6E1": 3.5, "NONE": 0.08}
+
+
+def _detect_colab_gpu_tier(gpu_name: str) -> Optional[str]:
+    up = (gpu_name or "").upper()
+    for tier in ("H100", "A100", "L4", "T4", "G4"):
+        if tier in up:
+            return tier
+    return None
+
+
+def _sync_colab_account_ccu(account: Dict[str, Any]) -> None:
+    try:
+        from app.colab_manager import fetch_account_ccu
+        def _persist_acc(aid: int, tok: str, exp: float):
+            db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+        info = fetch_account_ccu(account, persist_cb=_persist_acc)
+        db.update_colab_account(int(account["id"]), {**info, "last_synced_at": time.time(), "last_error": ""})
+    except Exception as exc:
+        logger.debug("Sync Colab CCU for account %s skipped: %s", account.get("email"), exc)
+
+
+def _sync_task_actual_colab_accel(task: Dict[str, Any], actual_spec: str, requested_spec: str) -> None:
+    actual_up = (actual_spec or "").upper().strip()
+    req_up = (requested_spec or "").upper().strip()
+    if not actual_up:
+        return
+    updates: Dict[str, Any] = {}
+    if (task.get("colab_accelerator") or "").upper() != actual_up:
+        updates["colab_accelerator"] = actual_up
+        task["colab_accelerator"] = actual_up
+    if req_up and req_up not in ("AUTO", actual_up):
+        note_tag = f"[自动降级: 请求 {req_up} -> 实际分配 {actual_up}]"
+        cur_notes = str(task.get("notes") or "").strip()
+        if note_tag not in cur_notes:
+            new_notes = f"{note_tag} {cur_notes}".strip()
+            updates["notes"] = new_notes
+            task["notes"] = new_notes
+    if updates:
+        db.update_task(int(task["id"]), updates)
 
 
 def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -643,6 +683,7 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
             if req_acc_id and int(s.get("colab_account_id") or 0) != int(req_acc_id):
                 continue
             if len(db.list_active_tasks_on_server(int(s["id"]))) == 0:
+                _sync_task_actual_colab_accel(task, spec, raw_spec)
                 return s, ""
 
     # 2. Pick Google Colab account (explicit or highest remaining Compute Units)
@@ -678,7 +719,11 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
     if not rt:
         return None, f"Colab 申请算力失败（已尝试 {' -> '.join(candidate_specs)}）: {last_err}"
 
-    name = f"colab-{chosen_spec.lower()}-t{task['id']}-{int(time.time()) % 1000}"
+    actual_spec = (rt.get("accelerator") or chosen_spec).upper()
+    _sync_task_actual_colab_accel(task, actual_spec, raw_spec)
+    _sync_colab_account_ccu(acc)
+
+    name = f"colab-{actual_spec.lower()}-t{task['id']}-{int(time.time()) % 1000}"
     kp = generate_ed25519_keypair(comment=name)
     srv = db.create_server({
         "name": name,
@@ -693,13 +738,15 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
         "provider": "colab",
         "colab_account_id": int(acc["id"]),
         "colab_endpoint": rt["endpoint"],
-        "colab_accelerator": rt["accelerator"],
+        "colab_accelerator": actual_spec,
         "colab_high_mem": rt["high_mem"],
         "colab_runtime_url": rt["proxy_url"],
         "colab_runtime_token": rt["proxy_token"],
         "colab_token_expires_at": rt["proxy_token_expires_at"],
         "colab_auto_stop_minutes": auto_stop,
-        "tags": ["Colab", rt["accelerator"]] + (["High-RAM"] if rt["high_mem"] else []),
+        "owner_user_id": task.get("created_by_user_id") or acc.get("owner_user_id"),
+        "owner_username": task.get("created_by_username") or acc.get("owner_username") or "",
+        "tags": ["Colab", actual_spec] + (["High-RAM"] if rt["high_mem"] else []),
         "notes": f"任务 #{task['id']} 按需创建 ({acc['email']})",
         "occupancy_config": OccupancyConfig(enabled=False).model_dump(),
     })
@@ -965,15 +1012,24 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
         used_gpu_mem = sum(g.get("mem_used_mb", 0) for g in gpus)
         gpu_mem_pct = round(100.0 * used_gpu_mem / total_gpu_mem, 1) if total_gpu_mem > 0 else 0.0
 
-        db.update_server(
-            sid,
-            {
-                "status": "online",
-                "last_metrics": metrics,
-                "last_heartbeat": now,
-                "last_error": "",
-            },
-        )
+        srv_updates: Dict[str, Any] = {
+            "status": "online",
+            "last_metrics": metrics,
+            "last_heartbeat": now,
+            "last_error": "",
+        }
+        is_colab_srv = str(server.get("provider") or "ssh").lower() == "colab"
+        detected_tier: Optional[str] = None
+        if is_colab_srv and gpus:
+            detected_tier = _detect_colab_gpu_tier(str(gpus[0].get("name") or ""))
+            old_tier = str(server.get("colab_accelerator") or "").upper()
+            if detected_tier and detected_tier != old_tier:
+                srv_updates["colab_accelerator"] = detected_tier
+                cur_name = str(server.get("name") or "")
+                if old_tier and cur_name.startswith(f"colab-{old_tier.lower()}-"):
+                    srv_updates["name"] = f"colab-{detected_tier.lower()}-" + cur_name[len(f"colab-{old_tier.lower()}-"):]
+
+        db.update_server(sid, srv_updates)
         db.record_metric_history(
             sid,
             float(metrics.get("cpu_percent", 0.0)),
@@ -985,7 +1041,22 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
         # Update running/paused tasks on this server (isolated so a single task probe error never marks server offline)
         gpu_procs = metrics.get("gpu_procs") or {}
         tasks = db.list_tasks(server_id=sid)
+        colab_hourly_rate = 0.0
+        if is_colab_srv:
+            acc_id_for_rate = server.get("colab_account_id")
+            acc_obj = db.get_colab_account(int(acc_id_for_rate), include_secrets=True) if acc_id_for_rate else None
+            if acc_obj:
+                if now - float(acc_obj.get("last_synced_at") or 0) >= 60:
+                    _sync_colab_account_ccu(acc_obj)
+                    acc_obj = db.get_colab_account(int(acc_id_for_rate)) or acc_obj
+                colab_hourly_rate = float(acc_obj.get("consumption_rate_hourly") or 0.0)
+            if colab_hourly_rate <= 0:
+                eff_tier = (detected_tier or server.get("colab_accelerator") or "T4").upper()
+                colab_hourly_rate = COLAB_TIER_HOURLY_CU.get(eff_tier, 1.7)
+
         for t in tasks:
+            if is_colab_srv and detected_tier and t["status"] in ("running", "paused", "queued"):
+                _sync_task_actual_colab_accel(t, detected_tier, str(t.get("colab_accelerator") or ""))
             if t["status"] not in ("running", "paused") or not t.get("pid"):
                 continue
             try:
@@ -999,20 +1070,20 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             if proc["alive"]:
                 new_status = "paused" if proc["paused"] else "running"
-                db.update_task(
-                    int(t["id"]),
-                    {
-                        "status": new_status,
-                        "resource_usage": {
-                            "cpu_percent": proc["cpu_percent"],
-                            "rss_mb": proc["rss_mb"],
-                            "gpu_mem_mb": proc["gpu_mem_mb"],
-                            "elapsed": proc["elapsed"],
-                            "process_count": proc["process_count"],
-                            "updated_at": now,
-                        },
+                t_updates: Dict[str, Any] = {
+                    "status": new_status,
+                    "resource_usage": {
+                        "cpu_percent": proc["cpu_percent"],
+                        "rss_mb": proc["rss_mb"],
+                        "gpu_mem_mb": proc["gpu_mem_mb"],
+                        "elapsed": proc["elapsed"],
+                        "process_count": proc["process_count"],
+                        "updated_at": now,
                     },
-                )
+                }
+                if is_colab_srv and t.get("started_at") and colab_hourly_rate > 0:
+                    t_updates["consumed_cu"] = round(max(0.0, (now - float(t["started_at"])) / 3600.0) * colab_hourly_rate, 3)
+                db.update_task(int(t["id"]), t_updates)
             else:
                 # Process ended; check _exit_code
                 exit_code = None
@@ -1026,15 +1097,15 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
                     if c == 0 and out.strip().lstrip("-").isdigit():
                         exit_code = int(out.strip())
                 final_status = "completed" if exit_code == 0 else "failed"
-                db.update_task(
-                    int(t["id"]),
-                    {
-                        "status": final_status,
-                        "exit_code": exit_code,
-                        "finished_at": now,
-                        "resource_usage": {},
-                    },
-                )
+                fin_updates: Dict[str, Any] = {
+                    "status": final_status,
+                    "exit_code": exit_code,
+                    "finished_at": now,
+                    "resource_usage": {},
+                }
+                if is_colab_srv and t.get("started_at") and colab_hourly_rate > 0:
+                    fin_updates["consumed_cu"] = round(max(0.0, (now - float(t["started_at"])) / 3600.0) * colab_hourly_rate, 3)
+                db.update_task(int(t["id"]), fin_updates)
 
         # Run one-time environment check on first online connect (isolated from online status)
         try:
@@ -1065,6 +1136,7 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
                                     def _persist_acc(aid: int, tok: str, exp: float):
                                         db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
                                     unassign_colab_runtime(acc, ep, persist_cb=_persist_acc)
+                                    _sync_colab_account_ccu(acc)
                                     ssh_manager.close_server(sid)
                                     db.update_server(sid, {
                                         "status": "offline",

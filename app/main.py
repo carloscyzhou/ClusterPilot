@@ -323,6 +323,7 @@ def login(payload: LoginRequest, request: Request) -> Dict[str, Any]:
     if not user:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     token = db.create_session(int(user["id"]))
+    user["preferences"] = db.get_user_preferences(int(user["id"]))
     audit_web(user, "auth.login", target_type="user", target_id=user["id"], target_name=user["username"], request=request)
     return {"token": token, "user": user}
 
@@ -345,7 +346,22 @@ def logout(
 
 @api_router.get("/api/auth/me")
 def me(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
-    return user
+    out = dict(user)
+    out["preferences"] = db.get_user_preferences(int(user["id"]))
+    return out
+
+
+@api_router.get("/api/auth/preferences")
+def get_my_preferences(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    return {"preferences": db.get_user_preferences(int(user["id"]))}
+
+
+@api_router.post("/api/auth/preferences")
+def update_my_preferences(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return {"ok": True, "preferences": db.set_user_preferences(int(user["id"]), payload)}
 
 
 @api_router.post("/api/auth/password")
@@ -540,9 +556,9 @@ def get_audit_logs(
     action: Optional[str] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
-    _user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    return db.list_audit_logs(username=username, source=source, action=action, limit=limit, offset=offset)
+    return db.list_audit_logs(username=username, source=source, action=action, limit=limit, offset=offset, viewer_user=user)
 
 
 # ---------------- Cluster Summary & Global Occupancy ----------------
@@ -564,7 +580,7 @@ def get_global_occupancy(_user: Dict[str, Any] = Depends(get_current_user)) -> D
 def update_global_occupancy(
     cfg: OccupancyConfig,
     request: Request,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(require_admin),
 ) -> Dict[str, Any]:
     res = db.set_default_occupancy_config(cfg.model_dump())
     audit_web(
@@ -1788,6 +1804,8 @@ async def provision_colab_server_api(
             "colab_runtime_token": rt["proxy_token"],
             "colab_token_expires_at": rt["proxy_token_expires_at"],
             "colab_auto_stop_minutes": auto_stop_minutes,
+            "owner_user_id": int(user["id"]),
+            "owner_username": user["username"],
             "tags": ["Colab", rt["accelerator"]] + (["High-RAM"] if rt["high_mem"] else []),
             "notes": f"Google Colab ({acc['email']})",
             "occupancy_config": occ_off,

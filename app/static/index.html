@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261216b" />
+  <link rel="stylesheet" href="static/styles.css?v=20261216c" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -201,7 +201,7 @@
                     <th>创建人</th>
                     <th>状态</th>
                     <th>环境</th>
-                    <th>剩余时间</th>
+                    <th class="th-sortable" id="thServerExpiry" onclick="cycleServerExpirySort()" data-tip="点击切换到期时间排序 / 恢复默认拖动顺序">剩余时间<span class="th-sort-ind" id="thServerExpiryInd"></span></th>
                     <th>GPU</th>
                     <th>当前任务</th>
                     <th>操作</th>
@@ -1291,6 +1291,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261216b"></script>
+  <script src="static/app.js?v=20261216c"></script>
 </body>
 </html>

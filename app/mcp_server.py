@@ -540,6 +540,16 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         task = db.get_task(tid)
         if not task:
             raise ValueError(f"任务 {tid} 不存在")
+        asid = task.get("assigned_server_id") or task.get("server_id")
+        if asid:
+            srv = db.get_server(int(asid))
+            if srv:
+                task["assigned_server_name"] = srv.get("name", "")
+                gpus = (srv.get("last_metrics") or {}).get("gpus") or []
+                if gpus:
+                    task["hardware_gpus"] = [g.get("name") for g in gpus if g.get("name")]
+                if srv.get("provider") == "colab" and srv.get("colab_accelerator"):
+                    task["actual_colab_accelerator"] = srv["colab_accelerator"]
         result: Dict[str, Any] = {"task": task}
         if args.get("include_logs", True):
             _, logs = sched_get_task_logs(tid, lines=int(args.get("log_lines", 50)))
@@ -969,11 +979,13 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         return {"ok": True, "task_ids": tids}
 
     if name == "list_audit_logs":
+        viewer_u = db.get_user(int(act["user_id"])) if act.get("user_id") else None
         logs = db.list_audit_logs(
             username=args.get("username"),
             source=args.get("source"),
             action=args.get("action"),
             limit=int(args.get("limit", 50)),
+            viewer_user=viewer_u,
         )
         return {"logs": logs}
 

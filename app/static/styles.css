@@ -859,13 +859,27 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
   white-space: nowrap;
 }
 
-#view-tasks th:nth-child(1), #view-tasks td:nth-child(1) { width: 22%; }
-#view-tasks th:nth-child(2), #view-tasks td:nth-child(2) { width: 8%; min-width: 84px; }
-#view-tasks th:nth-child(3), #view-tasks td:nth-child(3) { width: 17%; }
-#view-tasks th:nth-child(4), #view-tasks td:nth-child(4) { width: 14%; }
-#view-tasks th:nth-child(5), #view-tasks td:nth-child(5) { width: 18%; }
-#view-tasks th:nth-child(6), #view-tasks td:nth-child(6) { width: 6%; min-width: 56px; }
-#view-tasks th:nth-child(7), #view-tasks td:nth-child(7) { width: 15%; min-width: 210px; }
+#view-tasks th:nth-child(1), #view-tasks td:nth-child(1) { width: 27%; }
+#view-tasks th:nth-child(2), #view-tasks td:nth-child(2) { width: 7.5%; min-width: 78px; text-overflow: clip; }
+#view-tasks th:nth-child(3), #view-tasks td:nth-child(3) { width: 18.5%; }
+#view-tasks th:nth-child(4), #view-tasks td:nth-child(4) { width: 11%; }
+#view-tasks th:nth-child(5), #view-tasks td:nth-child(5) { width: 12%; }
+#view-tasks th:nth-child(6), #view-tasks td:nth-child(6) { width: 6.5%; min-width: 54px; }
+#view-tasks th:nth-child(7), #view-tasks td:nth-child(7) { width: 17.5%; min-width: 196px; text-overflow: clip; }
+
+.th-sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.15s;
+}
+.th-sortable:hover {
+  color: #e2e8f0;
+}
+.th-sort-ind {
+  color: #60a5fa;
+  font-weight: 700;
+  margin-left: 3px;
+}
 
 #view-users th:nth-child(1), #view-users td:nth-child(1) { width: 15%; }
 #view-users th:nth-child(2), #view-users td:nth-child(2) { width: 11%; }
@@ -1346,7 +1360,7 @@ td.empty-state {
   gap: 0;
 }
 .task-act-ctrl {
-  width: 92px;
+  width: 84px;
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
@@ -1354,7 +1368,7 @@ td.empty-state {
   flex-shrink: 0;
 }
 .task-act-ctrl .btn {
-  width: 44px;
+  width: 40px;
   height: 26px;
   padding: 0;
   justify-content: center;
@@ -1365,7 +1379,7 @@ td.empty-state {
   width: 1px;
   height: 14px;
   background: rgba(148, 163, 184, 0.22);
-  margin: 0 8px;
+  margin: 0 5px;
   flex-shrink: 0;
 }
 .task-act-common {

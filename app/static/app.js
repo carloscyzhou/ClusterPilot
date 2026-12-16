@@ -194,11 +194,56 @@ function toLocalDatetimeInput(ts) {
 }
 
 function releaseBadgeHtml(srv) {
-  if (!srv.release_at) return `<span class="badge badge-stopped">无期限</span>`;
-  if (srv.is_expired) return `<span class="badge badge-failed">已到期</span>`;
+  if (!srv.release_at) return `<span class="mono" style="color:var(--text-muted);font-size:12.5px;">无期限</span>`;
+  if (srv.is_expired) return `<span class="mono" style="color:#f87171;font-weight:600;font-size:12.5px;" data-tip="已于 ${esc(fmtTime(srv.release_at))} 到期">已到期</span>`;
   const rem = srv.remaining_seconds || 0;
-  const cls = srv.is_expiring_soon || rem <= 86400 ? "badge-expiring" : "badge-cyan";
-  return `<span class="badge ${cls}" data-tip="释放时间: ${esc(fmtTime(srv.release_at))}">剩 ${esc(fmtDuration(rem))}</span>`;
+  const urgent = srv.is_expiring_soon || rem <= 86400;
+  const style = urgent ? "color:#f87171;font-weight:600;font-size:12.5px;" : "color:#cbd5e1;font-size:12.5px;";
+  return `<span class="mono" style="${style}" data-tip="释放时间: ${esc(fmtTime(srv.release_at))}">剩 ${esc(fmtDuration(rem))}</span>`;
+}
+
+function updateServerExpirySortHeader() {
+  const ind = document.getElementById("thServerExpiryInd");
+  if (!ind) return;
+  const m = state.serverSortMode || "custom";
+  ind.textContent = m === "expiry_asc" ? "↑" : m === "expiry_desc" ? "↓" : "";
+}
+
+function sortServersForUser(list) {
+  const arr = [...(list || [])];
+  const m = state.serverSortMode || "custom";
+  if (m === "expiry_asc") {
+    arr.sort((a, b) => {
+      const ra = a.release_at ? Number(a.release_at) : Infinity;
+      const rb = b.release_at ? Number(b.release_at) : Infinity;
+      return ra !== rb ? ra - rb : (a.sort_order || 0) - (b.sort_order || 0);
+    });
+  } else if (m === "expiry_desc") {
+    arr.sort((a, b) => {
+      const ra = a.release_at ? Number(a.release_at) : -Infinity;
+      const rb = b.release_at ? Number(b.release_at) : -Infinity;
+      return ra !== rb ? rb - ra : (a.sort_order || 0) - (b.sort_order || 0);
+    });
+  }
+  return arr;
+}
+
+async function cycleServerExpirySort() {
+  const cur = state.serverSortMode || "custom";
+  const next = cur === "custom" ? "expiry_asc" : cur === "expiry_asc" ? "expiry_desc" : "custom";
+  state.serverSortMode = next;
+  updateServerExpirySortHeader();
+  renderServersTable();
+  renderDashboard();
+  const label = next === "expiry_asc" ? "按到期时间升序（最快到期优先）" : next === "expiry_desc" ? "按到期时间降序" : "已恢复默认拖动顺序";
+  toast(label);
+  try {
+    await api("/api/auth/preferences", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ server_sort_mode: next }),
+    });
+  } catch {}
 }
 
 let _pendingMutations = 0;
@@ -1426,9 +1471,13 @@ function applyLoggedInUser(user) {
   const avatarEl = document.getElementById("curUserAvatar");
   if (avatarEl) avatarEl.textContent = displayName.trim().charAt(0).toUpperCase() || "U";
   const roleEl = document.getElementById("curUserRole");
-  roleEl.textContent = user.role === "admin" ? "管理员 · ADMIN" : "成员 · MEMBER";
+  roleEl.textContent = user.role === "admin" ? "管理员" : "普通成员";
   roleEl.style.color = user.role === "admin" ? "#c4b5fd" : "#67e8f9";
   document.getElementById("navUsersBtn").style.display = user.role === "admin" ? "flex" : "none";
+  const gOcc = document.getElementById("globalOccCard");
+  if (gOcc) gOcc.style.display = user.role === "admin" ? "block" : "none";
+  state.serverSortMode = (user.preferences && user.preferences.server_sort_mode) || "custom";
+  updateServerExpirySortHeader();
   hideAuthOverlay();
 }
 
@@ -2159,7 +2208,10 @@ function renderAuditRowHtml(l) {
 function syncAuditUserFilter() {
   const wrap = document.getElementById("ssAuditUser");
   if (wrap) {
-    if ((!state.users || !state.users.length) && !state._loadingUsers && state.user && state.user.role === "admin") {
+    const isAdmin = !!(state.user && state.user.role === "admin");
+    wrap.style.display = isAdmin ? "inline-block" : "none";
+    if (!isAdmin) state.auditUserFilters = [];
+    if (isAdmin && (!state.users || !state.users.length) && !state._loadingUsers) {
       state._loadingUsers = true;
       api("/api/users").then((u) => { state.users = u || []; syncAuditUserFilter(); syncTaskServerFilterOptions(); }).catch(() => {}).finally(() => { state._loadingUsers = false; });
     }
@@ -3174,7 +3226,7 @@ function renderDashboard() {
 
   const grid = document.getElementById("dashboardServers");
   const provFilter = state.dashboardProviderFilter || "all";
-  const visibleServers = scopedServers.filter((srv) => {
+  const visibleServers = sortServersForUser(scopedServers).filter((srv) => {
     if (provFilter === "ssh" && (srv.provider || "ssh") === "colab") return false;
     if (provFilter === "colab" && srv.provider !== "colab") return false;
     return true;
@@ -3306,22 +3358,23 @@ function taskEtaBadgeHtml(t) {
 
 function taskUsageCellHtml(t) {
   const ru = t.resource_usage || {};
+  const cuTxt = Number(t.consumed_cu || 0) > 0 ? ` · ${Number(t.consumed_cu).toFixed(2)} CU` : "";
   if (t.status === "running" || t.status === "paused") {
     return `
-      <div class="mono" style="font-size:11.5px;">CPU ${ru.cpu_percent ?? 0}% · ${fmtMemShort(ru.rss_mb)} · V${fmtMemShort(ru.gpu_mem_mb)}</div>
+      <div class="mono" style="font-size:11.5px;">CPU ${ru.cpu_percent ?? 0}% · ${fmtMemShort(ru.rss_mb)} · V${fmtMemShort(ru.gpu_mem_mb)}${cuTxt}</div>
       ${taskEtaBadgeHtml(t)}`;
   }
   const hasDur = t.started_at && t.finished_at && t.finished_at >= t.started_at;
   const durStr = hasDur ? fmtCompactDuration(t.finished_at - t.started_at) : "";
   if (t.status === "completed") {
-    return `<span class="mono" style="color:var(--text-muted);font-size:12px;">${durStr ? `耗时 ${durStr}` : "-"}</span>`;
+    return `<span class="mono" style="color:var(--text-muted);font-size:12px;">${durStr ? `耗时 ${durStr}${cuTxt}` : cuTxt ? cuTxt.slice(3) : "-"}</span>`;
   }
   if (t.status === "failed") {
     const codeTxt = t.exit_code !== null && t.exit_code !== undefined ? `码 ${t.exit_code}` : "异常";
-    return `<span class="mono" style="color:#f87171;font-size:12px;">${codeTxt}${durStr ? ` · ${durStr}` : ""}</span>`;
+    return `<span class="mono" style="color:#f87171;font-size:12px;">${codeTxt}${durStr ? ` · ${durStr}` : ""}${cuTxt}</span>`;
   }
   if (t.status === "stopped") {
-    return `<span class="mono" style="color:var(--text-muted);font-size:12px;">${durStr ? `耗时 ${durStr}` : "-"}</span>`;
+    return `<span class="mono" style="color:var(--text-muted);font-size:12px;">${durStr ? `耗时 ${durStr}${cuTxt}` : cuTxt ? cuTxt.slice(3) : "-"}</span>`;
   }
   return `<span style="color:var(--text-muted);">-</span>`;
 }
@@ -3471,7 +3524,8 @@ function bindServerDragHandlers(tbody) {
 function renderServersTable() {
   const tbody = document.getElementById("serversTableBody");
   const allSsh = state.servers.filter((s) => (s.provider || "ssh") !== "colab");
-  const sshServers = filterResourcesByScopes(allSsh, state.serversScopes || [], "server");
+  const sshServers = sortServersForUser(filterResourcesByScopes(allSsh, state.serversScopes || [], "server"));
+  const canDragSort = (state.serverSortMode || "custom") === "custom";
   const sumEl = document.getElementById("sshNodesSummary");
   if (sumEl) {
     const onlineCnt = sshServers.filter((s) => s.status === "online").length;
@@ -3491,10 +3545,10 @@ function renderServersTable() {
       const releaseCell = releaseBadgeHtml(s);
       const canManage = !!(state.user && (state.user.role === "admin" || s.owner_user_id === state.user.id));
       return `
-      <tr draggable="true" data-server-id="${s.id}">
+      <tr draggable="${canDragSort ? "true" : "false"}" data-server-id="${s.id}">
         <td>
           <div class="srv-name-cell">
-            <span class="drag-handle" title="拖动调整客机顺序">${gripSvg}</span>
+            <span class="drag-handle" style="${canDragSort ? "" : "opacity:0.25;cursor:not-allowed;"}" title="${canDragSort ? "拖动调整客机顺序" : "点击「剩余时间」恢复默认顺序后可拖动"}">${gripSvg}</span>
             <div>
               <div style="font-weight:600;">${esc(s.name)}${s.use_proxy ? ` <span class="badge badge-purple" style="min-width:40px;height:18px;line-height:18px;font-size:10px;margin-left:4px;" data-tip="代理: ${esc(s.proxy_name || "自定义")} (${esc(s.proxy_url || "系统代理")})">${esc(s.proxy_name || "代理")}</span>` : ""}</div>
               <div class="mono" style="color:var(--text-muted);font-size:11px;">${esc(s.username)}@${esc(s.host)}:${s.port}</div>
@@ -3546,11 +3600,12 @@ function renderTasks() {
     .map((t) => {
       const usageHtml = taskUsageCellHtml(t);
 
+      const colabTip = (t.notes && (t.notes.includes("[自动降级:") || t.notes.includes("[实测显卡"))) ? ` data-tip="${esc(t.notes)}"` : "";
       const modeBadge =
         t.assign_mode === "auto"
           ? `<span class="badge badge-cyan">自动</span>`
           : t.assign_mode === "colab"
-          ? `<span class="badge badge-paused">Colab${t.colab_accelerator ? `·${esc(t.colab_accelerator)}` : ""}</span>`
+          ? `<span class="badge badge-paused"${colabTip}>Colab${t.colab_accelerator ? `·${esc(t.colab_accelerator)}` : ""}</span>`
           : `<span class="badge badge-purple">手动</span>`;
 
       const riskBadge = t.deadline_risk
@@ -3784,11 +3839,16 @@ function renderGlobalOccupancy() {
 
 function renderOccupancyServers() {
   const grid = document.getElementById("occupancyServersGrid");
-  if (!state.servers.length) {
-    grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;">暂无客机服务器</div>`;
+  const isAdmin = !!(state.user && state.user.role === "admin");
+  const myUid = state.user ? state.user.id : null;
+  const manageableServers = (state.servers || []).filter(
+    (s) => (s.provider || "ssh") !== "colab" && (isAdmin || (myUid && s.owner_user_id === myUid))
+  );
+  if (!manageableServers.length) {
+    grid.innerHTML = `<div class="card empty-state" style="grid-column:1/-1;">暂无您创建的客机节点（仅创建人或管理员可配置空闲保活占用）</div>`;
     return;
   }
-  grid.innerHTML = state.servers
+  grid.innerHTML = manageableServers
     .map((s) => {
       const cfg = s.occupancy_config || {};
       const prefix = `socc_${s.id}`;

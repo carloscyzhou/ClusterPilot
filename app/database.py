@@ -742,9 +742,22 @@ def list_audit_logs(
     action: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
+    viewer_user: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     clauses: List[str] = []
     params: List[Any] = []
+    if viewer_user and viewer_user.get("role") != "admin":
+        v_uid = int(viewer_user["id"])
+        vis_sids = sorted(get_visible_server_ids_for_user(viewer_user) or set())
+        vis_cids = sorted(get_visible_colab_account_ids_for_user(viewer_user) or set())
+        sys_parts = [f"a.target_type = 'task' AND a.target_id IN (SELECT id FROM tasks WHERE created_by_user_id = {v_uid})"]
+        if vis_sids:
+            sys_parts.append(f"a.target_type = 'server' AND a.target_id IN ({','.join(str(int(x)) for x in vis_sids)})")
+        if vis_cids:
+            sys_parts.append(f"a.target_type = 'colab' AND a.target_id IN ({','.join(str(int(x)) for x in vis_cids)})")
+        sys_cond = " OR ".join(f"({p})" for p in sys_parts)
+        clauses.append(f"(a.user_id = ? OR (a.source = 'system' AND ({sys_cond})))")
+        params.append(v_uid)
     if username:
         unames = [x.strip() for x in username.split(",") if x.strip()]
         if len(unames) == 1:
@@ -799,6 +812,20 @@ def set_setting(key: str, value: Any) -> None:
             """,
             (key, json.dumps(value, ensure_ascii=False)),
         )
+
+
+def get_user_preferences(user_id: int) -> Dict[str, Any]:
+    raw = get_setting(f"user_prefs:{int(user_id)}", {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def set_user_preferences(user_id: int, updates: Dict[str, Any]) -> Dict[str, Any]:
+    cur = get_user_preferences(user_id)
+    for k, v in (updates or {}).items():
+        if k in ("server_sort_mode",):
+            cur[k] = str(v or "custom")
+    set_setting(f"user_prefs:{int(user_id)}", cur)
+    return cur
 
 
 def get_default_occupancy_config() -> Dict[str, Any]:
@@ -1741,10 +1768,11 @@ def update_colab_account_meta(account_id: int, updates: Dict[str, Any]) -> Optio
 
 
 def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
-    """Return None for admin (all visible), or a set of server IDs owned by user or in user's resource groups."""
+    """Return None for admin (all visible), or a set of server IDs owned by user, in user's resource groups, or dynamically provisioned from visible Colab accounts."""
     if not user or user.get("role") == "admin":
         return None
     uid = int(user["id"])
+    vis_colabs = get_visible_colab_account_ids_for_user(user) or set()
     with db_session() as conn:
         owned = conn.execute("SELECT id FROM servers WHERE owner_user_id = ?", (uid,)).fetchall()
         grouped = conn.execute(
@@ -1756,7 +1784,14 @@ def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
             """,
             (uid,),
         ).fetchall()
-    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped}
+        colab_srvs = []
+        if vis_colabs:
+            ph = ",".join("?" for _ in vis_colabs)
+            colab_srvs = conn.execute(
+                f"SELECT id FROM servers WHERE provider = 'colab' AND colab_account_id IN ({ph})",
+                tuple(int(x) for x in vis_colabs),
+            ).fetchall()
+    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped} | {int(r["id"]) for r in colab_srvs}
 
 
 def get_visible_colab_account_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
