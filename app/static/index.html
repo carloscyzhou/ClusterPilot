@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261216a" />
+  <link rel="stylesheet" href="static/styles.css?v=20261216b" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -922,11 +922,12 @@
                 <div class="form-group" style="margin-bottom:0;">
                   <label>Colab GPU / TPU 规格</label>
                   <select id="taskColabAccel">
-                    <option value="T4">NVIDIA T4 (16GB)</option>
-                    <option value="L4">NVIDIA L4 (24GB)</option>
-                    <option value="A100">NVIDIA A100 (40GB)</option>
+                    <option value="AUTO" selected>自动择优降级 (H100 → A100 → L4 → G4 → T4)</option>
                     <option value="H100">NVIDIA H100 (80GB)</option>
+                    <option value="A100">NVIDIA A100 (40GB)</option>
+                    <option value="L4">NVIDIA L4 (24GB)</option>
                     <option value="G4">NVIDIA G4</option>
+                    <option value="T4">NVIDIA T4 (16GB)</option>
                     <option value="V5E1">Google TPU v5e-1</option>
                     <option value="V6E1">Google TPU v6e-1</option>
                     <option value="NONE">纯 CPU 实例</option>
@@ -1290,6 +1291,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261216a"></script>
+  <script src="static/app.js?v=20261216b"></script>
 </body>
 </html>

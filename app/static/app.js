@@ -3489,6 +3489,7 @@ function renderServersTable() {
       const gpus = m.gpus || [];
       const gpuText = !isOnline ? "-" : formatGpuModelSummary(gpus);
       const releaseCell = releaseBadgeHtml(s);
+      const canManage = !!(state.user && (state.user.role === "admin" || s.owner_user_id === state.user.id));
       return `
       <tr draggable="true" data-server-id="${s.id}">
         <td>
@@ -3516,8 +3517,7 @@ function renderServersTable() {
             <button class="btn btn-xs btn-primary" onclick="openServerDetail(${s.id})">详情</button>
             <button class="btn btn-xs" onclick="openWebSsh(${s.id})">SSH</button>
             <button class="btn btn-xs" onclick="testServer(${s.id})">测试</button>
-            <button class="btn btn-xs" onclick="openServerModal(${s.id})">编辑</button>
-            <button class="btn btn-xs btn-danger" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删除</button>
+            ${canManage ? `<button class="btn btn-xs" onclick="openServerModal(${s.id})">编辑</button><button class="btn btn-xs btn-danger" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删除</button>` : ""}
           </div>
         </td>
       </tr>`;
@@ -5273,6 +5273,7 @@ function renderColabModalContent() {
         subRowHtml = `<tr class="colab-inst-subrow"><td colspan="7">${instHtml}</td></tr>`;
       }
 
+      const canManageAcc = !!(state.user && (state.user.role === "admin" || a.owner_user_id === state.user.id));
       return `
       <tr class="colab-acc-row" onclick="toggleColabAccountRow(${a.id})">
         <td>
@@ -5290,9 +5291,9 @@ function renderColabModalContent() {
         <td class="mono" style="font-size:12px;color:var(--text-muted);">${synced}</td>
         <td onclick="event.stopPropagation()">
           <div class="action-row">
-            <button type="button" class="btn btn-xs" onclick="openColabEditModal(${a.id})">编辑</button>
+            ${canManageAcc ? `<button type="button" class="btn btn-xs" onclick="openColabEditModal(${a.id})">编辑</button>` : ""}
             <button type="button" class="btn btn-xs" onclick="refreshColabAccount(${a.id})">刷新</button>
-            <button type="button" class="btn btn-xs btn-danger" onclick="deleteColabAccount(${a.id}, '${esc(a.email)}')">移除</button>
+            ${canManageAcc ? `<button type="button" class="btn btn-xs btn-danger" onclick="deleteColabAccount(${a.id}, '${esc(a.email)}')">移除</button>` : ""}
           </div>
         </td>
       </tr>${subRowHtml}`;

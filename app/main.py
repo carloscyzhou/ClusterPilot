@@ -808,6 +808,8 @@ def get_server(server_id: int, _user: Dict[str, Any] = Depends(get_current_user)
     server = db.get_server(server_id)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可配置空闲保活占用")
     server["active_tasks"] = db.count_active_tasks_on_server(server_id)
     server["allocated_gpus"] = db.get_allocated_gpus_on_server(server_id)
     server["history"] = db.get_metric_history(server_id, limit=60)
@@ -901,9 +903,12 @@ async def delete_server(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> Dict[str, Any]:
     existing = db.get_server(server_id)
-    ssh_manager.close_server(server_id)
-    if not db.delete_server(server_id):
+    if not existing:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, existing):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可删除此节点")
+    ssh_manager.close_server(server_id)
+    db.delete_server(server_id)
     audit_web(
         user,
         "server.delete",
@@ -924,6 +929,8 @@ async def test_server(
     server = db.get_server(server_id, include_password=True)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可控制空闲保活占用")
     ok, msg, latency_ms = await asyncio.to_thread(ssh_manager.test_connection, server)
     return {"ok": ok, "message": msg, "latency_ms": latency_ms}
 
@@ -937,6 +944,8 @@ async def bootstrap_server_env(
     server = db.get_server(server_id, include_password=True)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可控制空闲保活占用")
     ok, py_path, msg = await asyncio.to_thread(ensure_worker_environment, server, True)
     audit_web(
         user,
@@ -960,6 +969,8 @@ async def bootstrap_server_logs(
     server = db.get_server(server_id, include_password=True)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可控制空闲保活占用")
     logs = await asyncio.to_thread(get_bootstrap_logs, server, lines)
     return {
         "ok": True,
@@ -991,6 +1002,8 @@ async def kill_server_process(
     server = db.get_server(server_id, include_password=True)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可控制空闲保活占用")
     ok, msg = await asyncio.to_thread(ssh_manager.kill_remote_process, server, pid, force)
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
@@ -1021,6 +1034,8 @@ async def update_server_occupancy(
     server = db.get_server(server_id)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可配置空闲保活占用")
     updated = db.update_server(server_id, {"occupancy_config": cfg.model_dump()})
     msg = "占用参数已保存"
     if apply_now and updated:
@@ -1054,6 +1069,8 @@ async def occupancy_action(
     server = db.get_server(server_id, include_password=True)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可控制空闲保活占用")
     if req.action == "deploy":
         ok, msg = await asyncio.to_thread(deploy_occupier, server, True)
     elif req.action == "start":
@@ -1087,6 +1104,8 @@ async def occupancy_logs(
     server = db.get_server(server_id, include_password=True)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可控制空闲保活占用")
     logs = await asyncio.to_thread(get_occupier_logs, server, lines)
     return {"ok": True, "logs": logs}
 
@@ -1484,6 +1503,8 @@ async def create_http_ssh_session(
     server = db.get_server(server_id, include_password=True)
     if not server:
         raise HTTPException(status_code=404, detail="服务器不存在")
+    if not db.can_manage_server(user, server):
+        raise HTTPException(status_code=403, detail="仅管理员或该算力创建人可控制空闲保活占用")
     try:
         sess = await asyncio.to_thread(http_ssh_mgr.create, server, int(user["id"]), cols, rows, session_key)
     except Exception as exc:
@@ -1704,6 +1725,10 @@ async def delete_colab_account_api(
     acc = db.get_colab_account(account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="Colab 账号不存在")
+    is_admin = user.get("role") == "admin"
+    is_owner = acc.get("owner_user_id") is not None and int(acc["owner_user_id"]) == int(user["id"])
+    if not is_admin and not is_owner:
+        raise HTTPException(status_code=403, detail="仅管理员或创建人可移除该 Colab 账号")
     db.delete_colab_account(account_id)
     audit_web(user, "colab.account.delete", target_type="colab", target_id=account_id, target_name=acc["email"], request=request)
     return {"ok": True}
@@ -1887,6 +1912,10 @@ async def update_colab_account_api(
     acc = db.get_colab_account(account_id)
     if not acc:
         raise HTTPException(status_code=404, detail="Colab 账号不存在")
+    is_admin = user.get("role") == "admin"
+    is_owner = acc.get("owner_user_id") is not None and int(acc["owner_user_id"]) == int(user["id"])
+    if not is_admin and not is_owner:
+        raise HTTPException(status_code=403, detail="仅管理员或创建人可移除该 Colab 账号")
     is_admin = user.get("role") == "admin"
     is_owner = acc.get("owner_user_id") is not None and int(acc["owner_user_id"]) == int(user["id"])
     if not is_admin and not is_owner:

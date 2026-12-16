@@ -614,30 +614,41 @@ def _compute_head_reservation(
     return best[1], best[2], best[3]
 
 
+COLAB_GPU_TIERS = ["H100", "A100", "L4", "G4", "T4"]
+
+
 def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Reuse an idle matching Colab server or provision a fresh one on demand for a colab-mode task."""
-    acc_spec = (task.get("colab_accelerator") or "T4").upper().strip()
+    """Reuse an idle matching Colab server or provision a fresh one (highest GPU tier first with auto-downgrade)."""
+    raw_spec = (task.get("colab_accelerator") or "AUTO").upper().strip()
+    if raw_spec in ("", "AUTO"):
+        candidate_specs = list(COLAB_GPU_TIERS)
+    elif raw_spec in COLAB_GPU_TIERS:
+        candidate_specs = COLAB_GPU_TIERS[COLAB_GPU_TIERS.index(raw_spec):]
+    else:
+        candidate_specs = [raw_spec]
     high_mem = bool(task.get("colab_high_mem"))
     req_acc_id = task.get("colab_account_id")
-    auto_stop = int(task.get("colab_auto_stop_minutes", 15))
+    auto_stop = int(task.get("colab_auto_stop_minutes", 2))
 
-    # 1. Reuse an existing online idle Colab server with matching spec
-    for s in db.list_servers(include_password=True):
-        if s.get("provider") != "colab":
-            continue
-        if s.get("status") != "online" or not (s.get("colab_endpoint") or "").strip():
-            continue
-        if (s.get("colab_accelerator") or "").upper() != acc_spec:
-            continue
-        if req_acc_id and int(s.get("colab_account_id") or 0) != int(req_acc_id):
-            continue
-        if len(db.list_active_tasks_on_server(int(s["id"]))) == 0:
-            return s, ""
+    # 1. Reuse an existing online idle Colab server matching highest available candidate spec
+    existing_servers = db.list_servers(include_password=True)
+    for spec in candidate_specs:
+        for s in existing_servers:
+            if s.get("provider") != "colab":
+                continue
+            if s.get("status") != "online" or not (s.get("colab_endpoint") or "").strip():
+                continue
+            if (s.get("colab_accelerator") or "").upper() != spec:
+                continue
+            if req_acc_id and int(s.get("colab_account_id") or 0) != int(req_acc_id):
+                continue
+            if len(db.list_active_tasks_on_server(int(s["id"]))) == 0:
+                return s, ""
 
     # 2. Pick Google Colab account (explicit or highest remaining Compute Units)
     accounts = db.list_colab_accounts(include_secrets=True)
     if not accounts:
-        return None, "不可满足：未绑定 Google Colab 账号，请先在「客机管理」下方绑定"
+        return None, "不可满足：未绑定 Google Colab 账号，请先在「算力管理」下方绑定"
     if req_acc_id:
         acc = db.get_colab_account(int(req_acc_id), include_secrets=True)
         if not acc:
@@ -653,12 +664,21 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
     def _persist_acc(aid: int, tok: str, exp: float):
         db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
 
-    try:
-        rt = assign_colab_runtime(acc, acc_spec, high_mem, persist_cb=_persist_acc)
-    except Exception as exc:
-        return None, f"Colab 申请算力失败: {exc}"
+    rt = None
+    chosen_spec = candidate_specs[0]
+    last_err = ""
+    for spec in candidate_specs:
+        try:
+            rt = assign_colab_runtime(acc, spec, high_mem, persist_cb=_persist_acc)
+            chosen_spec = spec
+            break
+        except Exception as exc:
+            last_err = str(exc)
+            logger.info("Colab assign %s failed, trying lower tier: %s", spec, exc)
+    if not rt:
+        return None, f"Colab 申请算力失败（已尝试 {' -> '.join(candidate_specs)}）: {last_err}"
 
-    name = f"colab-{acc_spec.lower()}-t{task['id']}-{int(time.time()) % 1000}"
+    name = f"colab-{chosen_spec.lower()}-t{task['id']}-{int(time.time()) % 1000}"
     kp = generate_ed25519_keypair(comment=name)
     srv = db.create_server({
         "name": name,
@@ -746,6 +766,22 @@ def dispatch_queued_tasks() -> int:
 
         picked = select_server_for_task(task, reserved_gpus_by_server=reserved_map, now=now)
         if not picked:
+            # If auto mode and all SSH servers are unavailable (none online & non-expired), fallback to Colab
+            if task.get("assign_mode") == "auto":
+                has_usable_ssh = any(
+                    (s.get("provider") or "ssh") != "colab"
+                    and s.get("status") == "online"
+                    and not s.get("is_expired")
+                    for s in db.list_servers()
+                )
+                if not has_usable_ssh and any(float(a.get("current_balance") or 0) > 0 for a in db.list_colab_accounts()):
+                    colab_srv, err_msg = _provision_or_reuse_colab_server(task)
+                    if colab_srv:
+                        gpu_ids = [0] if int(task.get("gpu_count", 1)) > 0 else []
+                        ok, _ = launch_task(task, colab_srv, gpu_ids)
+                        if ok:
+                            dispatched += 1
+                        continue
             # First blocked task establishes the EASY Backfill head reservation
             if head_reservation is None:
                 head_reservation = _compute_head_reservation(task, now=now)
