@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261218h" />
+  <link rel="stylesheet" href="static/styles.css?v=20261218i" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -1479,8 +1479,14 @@
               </div>
             </div>
             <div class="form-group">
-              <label>默认模型</label>
-              <input type="text" id="llmDefaultModel" class="mono" placeholder="如 gpt-4o-mini / deepseek-chat" />
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <label style="margin:0;">默认模型</label>
+                <span id="llmModalModelsCount" style="font-size:11px;color:var(--text-muted);"></span>
+              </div>
+              <div class="proxy-select-row">
+                <div class="ss-wrap ss-full" id="llmModelSelect" style="flex:1;min-width:0;"></div>
+                <button type="button" class="btn btn-sm" id="llmFetchModelsBtn" onclick="fetchLlmModelsForModal()">拉取模型</button>
+              </div>
             </div>
             <div class="form-group">
               <label>网络代理</label>
@@ -1530,6 +1536,16 @@
             </div>
           </div>
         </div>
+        <div class="form-group" style="margin-bottom:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <label style="margin:0;">调用模型</label>
+            <span id="llmUsageModelsMeta" style="font-size:11px;color:var(--text-muted);"></span>
+          </div>
+          <div class="proxy-select-row">
+            <div class="ss-wrap ss-full" id="llmUsageModelSelect" style="flex:1;min-width:0;"></div>
+            <button type="button" class="btn btn-sm" id="llmUsageRefreshModelsBtn" onclick="refreshLlmUsageModels(true)">刷新模型</button>
+          </div>
+        </div>
         <div class="seg-control" style="margin-bottom:12px;">
           <button type="button" class="seg-btn active" id="llmTabEnv" onclick="setLlmUsageTab('env')">环境变量</button>
           <button type="button" class="seg-btn" id="llmTabPython" onclick="setLlmUsageTab('python')">Python SDK</button>
@@ -1560,6 +1576,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261218g"></script>
+  <script src="static/app.js?v=20261218i"></script>
 </body>
 </html>

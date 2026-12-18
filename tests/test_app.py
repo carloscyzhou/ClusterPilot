@@ -726,7 +726,7 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     )
     assert r_list.status_code == 200
     tools = r_list.json()["result"]["tools"]
-    assert len(tools) == 33
+    assert len(tools) == 34
     by_name = {t["name"]: t for t in tools}
     for t in tools:
         ann = t.get("annotations")
@@ -740,11 +740,11 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     assert by_name["delete_task"]["annotations"]["destructiveHint"] is True
     assert by_name["stop_colab_server"]["annotations"]["destructiveHint"] is True
 
-    # 2. First call injects _mcp_update_notice with v2.9.0; second call does not
+    # 2. First call injects _mcp_update_notice with v2.10.0; second call does not
     d1, err1 = mcp_call("list_proxies", {}, req_id=101)
     assert not err1
     assert "_mcp_update_notice" in d1
-    assert "v2.9.0" in d1["_mcp_update_notice"]
+    assert "v2.10.0" in d1["_mcp_update_notice"]
     d2, err2 = mcp_call("list_proxies", {}, req_id=102)
     assert not err2
     assert "_mcp_update_notice" not in d2
@@ -1336,6 +1336,90 @@ def test_llm_keys_isolation_proxy_relay_and_mcp(client: TestClient, monkeypatch:
     # Alice can delete her own key via MCP
     alice_del = _mcp(mcp_alice_key, "delete_llm_key", {"key_id": ds_id})
     assert alice_del["ok"] is True
+
+    # 7. Dynamic model fetching via base_url + key, caching available_models, and stale/daily auto-refresh
+    fetch_calls = []
+
+    class _FakeModelsResp:
+        def __init__(self, models_list):
+            self.status_code = 200
+            self._models = models_list
+            self.text = ""
+
+        def json(self):
+            return {"data": [{"id": m} for m in self._models]}
+
+    upstream_model_versions = [
+        ["gpt-4o", "gpt-4o-mini", "o3-mini"],
+        ["gpt-4o", "gpt-4o-mini", "o3-mini", "gpt-5-preview"],
+    ]
+
+    class _FakeModelClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, headers=None):
+            idx = min(len(fetch_calls), len(upstream_model_versions) - 1)
+            fetch_calls.append({"url": url, "headers": dict(headers or {}), "kwargs": dict(self.kwargs)})
+            return _FakeModelsResp(upstream_model_versions[idx])
+
+    monkeypatch.setattr(lg.httpx, "AsyncClient", _FakeModelClient)
+
+    # Ad-hoc fetch before saving key (from modal)
+    r_fetch = client.post(
+        f"{PREFIX}/api/llm/models/fetch",
+        headers=h_alice,
+        json={"base_url": "https://api.openai.com/v1", "api_key": "sk-live-fetch", "api_format": "openai"},
+    )
+    assert r_fetch.status_code == 200
+    assert r_fetch.json()["ok"] is True
+    assert r_fetch.json()["models"] == ["gpt-4o", "gpt-4o-mini", "o3-mini"]
+    assert fetch_calls[-1]["url"] == "https://api.openai.com/v1/models"
+
+    # Save key with fetched available_models
+    r_saved_m = client.post(
+        f"{PREFIX}/api/llm/keys",
+        headers=h_alice,
+        json={
+            "provider": "openai",
+            "name": "OpenAI-动态模型",
+            "api_key": "sk-live-fetch",
+            "default_model": "gpt-4o",
+            "available_models": r_fetch.json()["models"],
+        },
+    )
+    assert r_saved_m.status_code == 200
+    km = r_saved_m.json()
+    assert km["available_models"] == ["gpt-4o", "gpt-4o-mini", "o3-mini"]
+    assert km["models_synced_at"] is not None
+
+    # refresh=auto while fresh returns cached models without hitting upstream
+    prev_calls = len(fetch_calls)
+    r_auto_fresh = client.get(f"{PREFIX}/api/llm/keys/{km['id']}/models?refresh=auto", headers=h_alice)
+    assert r_auto_fresh.status_code == 200
+    assert r_auto_fresh.json()["refreshed"] is False
+    assert len(fetch_calls) == prev_calls
+
+    # Backdate models_synced_at to yesterday -> refresh=auto automatically fetches latest upstream models!
+    from app import database as db_mod
+    with db_mod.db_session() as conn:
+        conn.execute("UPDATE llm_keys SET models_synced_at = ? WHERE id = ?", (time.time() - 90000, km["id"]))
+
+    mc_models = _mcp(mcp_alice_key, "list_llm_models", {"key_id": km["id"], "refresh": "auto"})
+    assert mc_models["ok"] is True
+    assert mc_models["refreshed"] is True
+    assert "gpt-5-preview" in mc_models["models"]
+    assert len(fetch_calls) == prev_calls + 1
+
+    # Stored list in DB is now updated to latest models
+    r_cached = client.get(f"{PREFIX}/api/llm/keys/{km['id']}/models?refresh=false", headers=h_alice)
+    assert "gpt-5-preview" in r_cached.json()["models"]
 
 
 

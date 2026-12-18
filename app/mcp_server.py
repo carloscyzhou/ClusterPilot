@@ -10,12 +10,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from app import __version__
-MCP_TOOLS_VERSION = "2.9.0"
+MCP_TOOLS_VERSION = "2.10.0"
 _NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
 from app.config import BASE_PATH
 from app.llm_gateway import (
+    get_or_sync_llm_models,
     list_llm_providers,
     normalize_base_url,
     resolve_provider_defaults,
@@ -408,8 +409,25 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "list_llm_keys",
-        "description": "列出当前用户个人保存的大模型 API Key 配置与平台转发令牌（严格按用户隔离，不可跨用户查看或分享）。",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "列出当前用户个人保存的大模型 API Key 配置、已缓存可用模型列表与平台转发令牌（严格按用户隔离，不可跨用户查看或分享）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh_stale_models": {"type": "boolean", "default": False, "description": "是否自动刷新未同步或隔日过期的上游模型列表"},
+            },
+        },
+    },
+    {
+        "name": "list_llm_models",
+        "description": "获取指定大模型密钥的可用模型列表（默认 refresh=auto：若未同步或隔日过期则自动通过根地址+Key+代理向厂商拉取最新列表并缓存）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key_id": {"type": "integer", "description": "模型密钥 ID"},
+                "refresh": {"type": "string", "enum": ["auto", "true", "false"], "default": "auto", "description": "刷新策略：auto(隔日自动拉新) / true(强制拉新) / false(仅读缓存)"},
+            },
+            "required": ["key_id"],
+        },
     },
     {
         "name": "create_llm_key",
@@ -423,6 +441,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "base_url": {"type": "string", "description": "可选，上游接口地址 Base URL；预设厂商可留空自动填入，custom 厂商必填"},
                 "api_format": {"type": "string", "enum": ["openai", "anthropic", "gemini", "custom"], "description": "可选，协议格式，预设厂商自动匹配"},
                 "default_model": {"type": "string", "description": "可选，默认模型名称（如 gpt-4o-mini / deepseek-chat）"},
+                "available_models": {"type": "array", "items": {"type": "string"}, "description": "可选，已拉取的可用模型 ID 列表"},
                 "proxy_id": {"type": "integer", "description": "可选，绑定平台网络代理 ID（与客机复用同一套代理，可用 list_proxies 查询）"},
                 "is_active": {"type": "boolean", "default": True, "description": "是否启用转发"},
                 "notes": {"type": "string", "default": ""},
@@ -432,7 +451,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
     {
         "name": "update_llm_key",
-        "description": "修改当前用户的个人大模型 API Key 配置（支持更换上游 Key、修改代理、启停或轮换平台转发令牌）。",
+        "description": "修改当前用户的个人大模型 API Key 配置（支持更换上游 Key、修改代理、更新模型列表、启停或轮换平台转发令牌）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -442,6 +461,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "api_format": {"type": "string", "enum": ["openai", "anthropic", "gemini", "custom"]},
                 "api_key": {"type": "string", "description": "可选，新的上游 API Key"},
                 "default_model": {"type": "string"},
+                "available_models": {"type": "array", "items": {"type": "string"}, "description": "可选，更新缓存的可用模型 ID 列表"},
                 "proxy_id": {"type": "integer", "description": "可选，绑定代理 ID"},
                 "clear_proxy": {"type": "boolean", "default": False, "description": "设为 true 清除代理改为直连"},
                 "is_active": {"type": "boolean"},
@@ -496,6 +516,7 @@ _TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "list_audit_logs": {"title": "查询审计日志", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "list_llm_providers": {"title": "列出大模型厂商预设", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "list_llm_keys": {"title": "列出个人大模型密钥", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_llm_models": {"title": "获取并同步可用模型列表", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
     "test_llm_key": {"title": "测试大模型连通性", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
     # --- Edit / Non-destructive Write (编辑与调度类) ---
     "add_server": {"title": "添加算力节点", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
@@ -1279,19 +1300,43 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             "relay_openai_path": f"{BASE_PATH}/llm/v1",
         }
 
-    if name in ("list_llm_keys", "create_llm_key", "update_llm_key", "delete_llm_key", "test_llm_key"):
+    if name in ("list_llm_keys", "list_llm_models", "create_llm_key", "update_llm_key", "delete_llm_key", "test_llm_key"):
         uid = act.get("user_id")
         if not uid:
             return {"ok": False, "error": "大模型密钥严格按个人用户隔离，请使用个人 MCP Key 调用"}
         uid = int(uid)
 
         if name == "list_llm_keys":
+            if bool(args.get("refresh_stale_models", False)):
+                for k_item in db.list_llm_keys(uid, include_relay_token=False):
+                    if k_item.get("is_active"):
+                        full_rec = db.get_llm_key(int(k_item["id"]), uid, include_secrets=True, include_relay_token=False)
+                        if full_rec:
+                            asyncio.run(get_or_sync_llm_models(full_rec, force=False))
             keys = db.list_llm_keys(uid, include_relay_token=True)
             return {
                 "keys": keys,
                 "relay_path_prefix": f"{BASE_PATH}/llm",
                 "relay_openai_path": f"{BASE_PATH}/llm/v1",
             }
+
+        if name == "list_llm_models":
+            kid = int(args["key_id"])
+            refresh_mode = str(args.get("refresh") or "auto").strip().lower()
+            key_rec = db.get_llm_key(kid, uid, include_secrets=True, include_relay_token=False)
+            if not key_rec:
+                return {"ok": False, "error": f"模型密钥 {kid} 不存在或无权访问"}
+            if refresh_mode == "false":
+                cached = list(key_rec.get("available_models") or [])
+                return {
+                    "ok": True,
+                    "refreshed": False,
+                    "models": cached,
+                    "count": len(cached),
+                    "default_model": key_rec.get("default_model") or "",
+                    "models_synced_at": key_rec.get("models_synced_at"),
+                }
+            return asyncio.run(get_or_sync_llm_models(key_rec, force=(refresh_mode == "true")))
 
         if name == "create_llm_key":
             import sqlite3 as _sqlite3
@@ -1323,6 +1368,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
                         "api_format": resolved["api_format"],
                         "api_key": api_key,
                         "default_model": resolved["default_model"],
+                        "available_models": args.get("available_models") or [],
                         "proxy_id": int(proxy_id) if proxy_id is not None else None,
                         "is_active": bool(args.get("is_active", True)),
                         "notes": str(args.get("notes") or ""),
@@ -1347,7 +1393,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             if not existing:
                 return {"ok": False, "error": f"模型密钥 {kid} 不存在或无权访问"}
             updates: Dict[str, Any] = {}
-            for k in ("name", "base_url", "api_format", "api_key", "default_model", "proxy_id", "clear_proxy", "is_active", "rotate_relay_token", "notes"):
+            for k in ("name", "base_url", "api_format", "api_key", "default_model", "available_models", "proxy_id", "clear_proxy", "is_active", "rotate_relay_token", "notes"):
                 if k in args and args[k] is not None:
                     updates[k] = args[k]
             if "base_url" in updates:
@@ -1463,9 +1509,9 @@ def handle_mcp_message(
                 _NOTIFIED_MCP_ACTORS.add(actor_key)
                 notice_text = (
                     f"[系统通知] ClusterPilot MCP 工具已更新至 v{MCP_TOOLS_VERSION}："
-                    "1) 新增个人大模型接入与代理转发功能（list_llm_providers / list_llm_keys / create_llm_key / update_llm_key / delete_llm_key / test_llm_key），"
-                    "支持预置主流厂商与自定义链接、同厂商多 Key、严格按用户隔离不共享，并复用平台代理向客机提供 /llm/v1 转发网关；"
-                    "2) 全部 33 个工具均带标准 MCP ToolAnnotations 权限分类（只读 / 编辑 / 高风险删停）；"
+                    "1) 新增 list_llm_models 工具，支持通过根地址+Key+代理拉取并缓存完整可用模型列表，且在隔日/最新调用时自动刷新（refresh=auto）；"
+                    "2) list_llm_keys / create_llm_key / update_llm_key 同步支持 available_models 缓存与 refresh_stale_models；"
+                    "3) 全部 34 个工具均带标准 MCP ToolAnnotations 权限分类；"
                     "请刷新 MCP 工具列表以加载最新定义。"
                 )
                 if isinstance(data, dict):

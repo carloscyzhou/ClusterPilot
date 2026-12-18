@@ -23,8 +23,12 @@ const state = {
   llmKeys: [],
   llmRelayInfo: null,
   llmProviderFilter: "all",
+  llmModalModels: [],
+  llmModalSelectedModel: "",
   llmUsageKeyId: null,
   llmUsageTab: "env",
+  llmUsageModels: [],
+  llmUsageSelectedModel: "",
   auditLogs: [],
   auditOffset: 0,
   auditHasMore: true,
@@ -2448,23 +2452,34 @@ function renderSearchSelect(containerId, cfg) {
     }
   } else {
     const found = options.find((o) => String(o.value) === selected);
-    triggerInner = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(found ? found.label : placeholder)}</span>`;
+    const displayLabel = found ? found.label : (cfg.allowCustom && selected ? selected : placeholder);
+    const isPlaceholder = !found && !(cfg.allowCustom && selected);
+    triggerInner = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;${isPlaceholder ? "color:var(--text-muted);" : ""}">${esc(displayLabel)}</span>`;
   }
 
   const q = query.trim().toLowerCase();
   const filtered = q ? options.filter((o) => String(o.label).toLowerCase().includes(q) || String(o.sub || "").toLowerCase().includes(q)) : options;
-  const listHtml = filtered.length
-    ? filtered
-        .map((o) => {
-          const valStr = String(o.value);
-          const isSel = multiple ? selected.has(valStr) : selected === valStr;
-          return `<div class="ss-opt ${isSel ? "selected" : ""}" onclick="event.stopPropagation();ssToggleOpt('${containerId}','${esc(valStr)}')">
-            <span>${esc(o.label)}${o.sub ? ` <span style="color:var(--text-muted);font-size:11px;">${esc(o.sub)}</span>` : ""}</span>
-            ${isSel ? `<span>✓</span>` : ""}
-          </div>`;
-        })
-        .join("")
-    : `<div class="ss-empty">无匹配项</div>`;
+  const rawQuery = query.trim();
+  const hasExact = rawQuery && options.some((o) => String(o.value).toLowerCase() === q);
+  let listItems = filtered
+    .map((o) => {
+      const valStr = String(o.value);
+      const isSel = multiple ? selected.has(valStr) : selected === valStr;
+      return `<div class="ss-opt ${isSel ? "selected" : ""}" onclick="event.stopPropagation();ssToggleOpt('${containerId}','${esc(valStr)}')">
+        <span>${esc(o.label)}${o.sub ? ` <span style="color:var(--text-muted);font-size:11px;">${esc(o.sub)}</span>` : ""}</span>
+        ${isSel ? `<span>✓</span>` : ""}
+      </div>`;
+    });
+  if (cfg.allowCustom && !multiple && rawQuery && !hasExact) {
+    listItems.unshift(
+      `<div class="ss-opt" onclick="event.stopPropagation();ssToggleOpt('${containerId}','${esc(rawQuery)}')">
+        <span>使用「${esc(rawQuery)}」</span>
+      </div>`
+    );
+  }
+  const listHtml = listItems.length
+    ? listItems.join("")
+    : `<div class="ss-empty">${cfg.emptyText || "无匹配项"}</div>`;
 
   const wasOpen = wrap.classList.contains("open");
   const prevList = wasOpen ? wrap.querySelector(".ss-list") : null;
@@ -6128,6 +6143,10 @@ function renderLlmKeysTable() {
       const usedMeta = k.last_used_at
         ? `${k.request_count || 0} 次 · ${fmtDateTimeShort(k.last_used_at)}`
         : `${k.request_count || 0} 次调用`;
+      const modelsCount = (k.available_models || []).length;
+      const modelMetaHtml = modelsCount
+        ? `<span class="badge badge-info" style="font-size:10.5px;">${modelsCount} 个模型</span>`
+        : "";
       return `
       <tr>
         <td>
@@ -6139,7 +6158,7 @@ function renderLlmKeysTable() {
         </td>
         <td>
           <div class="llm-cell-main mono" style="font-size:12px;font-weight:500;" data-full="${esc(k.base_url)}">${esc(k.base_url)}</div>
-          <div class="llm-cell-sub mono">${esc(k.default_model || "未指定默认模型")}</div>
+          <div class="llm-cell-sub mono"><span>${esc(k.default_model || "未指定默认模型")}</span>${modelMetaHtml}</div>
         </td>
         <td>${proxyHtml}</td>
         <td>
@@ -6194,7 +6213,6 @@ function selectLlmProvider(providerId, preserveCustomValues = false) {
 
   const baseEl = document.getElementById("llmBaseUrl");
   const fmtEl = document.getElementById("llmApiFormat");
-  const modelEl = document.getElementById("llmDefaultModel");
   const keyEl = document.getElementById("llmApiKey");
 
   if (baseEl) {
@@ -6202,12 +6220,94 @@ function selectLlmProvider(providerId, preserveCustomValues = false) {
     baseEl.placeholder = preset.base_url || "https://your-llm-gateway.example.com/v1";
   }
   if (fmtEl) fmtEl.value = preset.api_format || "openai";
-  if (modelEl) {
-    modelEl.value = preset.default_model || "";
-    modelEl.placeholder = preset.default_model || "如 gpt-4o-mini";
-  }
+  state.llmModalModels = [];
+  state.llmModalSelectedModel = preset.default_model || "";
+  renderLlmModalModelSelect();
   if (keyEl && !document.getElementById("llmKeyId").value) {
     keyEl.placeholder = preset.key_placeholder || "输入上游 API Key";
+  }
+}
+
+function renderLlmModalModelSelect() {
+  const models = state.llmModalModels || [];
+  const selected = state.llmModalSelectedModel || "";
+  const opts = models.map((m) => ({ value: m, label: m }));
+  if (selected && !models.includes(selected)) {
+    opts.unshift({ value: selected, label: selected });
+  }
+  renderSearchSelect("llmModelSelect", {
+    multiple: false,
+    allowCustom: true,
+    placeholder: models.length ? "搜索并选择默认模型..." : "先点右侧拉取模型，或直接输入搜索",
+    emptyText: "输入自定义模型名回车或点击上方使用",
+    options: opts,
+    value: selected,
+    onChange: (val) => {
+      state.llmModalSelectedModel = val || "";
+    },
+  });
+  const countEl = document.getElementById("llmModalModelsCount");
+  if (countEl) {
+    countEl.textContent = models.length ? `已获取 ${models.length} 个模型` : "";
+  }
+}
+
+async function fetchLlmModelsForModal() {
+  const keyIdVal = document.getElementById("llmKeyId").value;
+  const baseUrl = (document.getElementById("llmBaseUrl").value || "").trim();
+  const apiKey = (document.getElementById("llmApiKey").value || "").trim();
+  const apiFormat = document.getElementById("llmApiFormat").value || "openai";
+  const proxyVal = document.getElementById("llmProxyId").value;
+
+  if (!baseUrl) {
+    toast("请先填写接口地址 Base URL", "error");
+    return;
+  }
+  if (!apiKey && !keyIdVal) {
+    toast("请先填写上游 API Key", "error");
+    return;
+  }
+
+  const btn = document.getElementById("llmFetchModelsBtn");
+  const oldText = btn ? btn.textContent : "拉取模型";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "拉取中...";
+  }
+  try {
+    const payload = {
+      base_url: baseUrl,
+      api_key: apiKey,
+      api_format: apiFormat,
+      proxy_id: proxyVal ? Number(proxyVal) : null,
+    };
+    if (keyIdVal) payload.key_id = Number(keyIdVal);
+    const res = await api("/api/llm/models/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      toast(res.message || "拉取模型列表失败", "error");
+      return;
+    }
+    state.llmModalModels = res.models || [];
+    if (!state.llmModalSelectedModel && state.llmModalModels.length) {
+      state.llmModalSelectedModel = state.llmModalModels[0];
+    }
+    renderLlmModalModelSelect();
+    toast(res.message || `已拉取 ${state.llmModalModels.length} 个模型`, "success");
+    if (state.llmModalModels.length) {
+      const wrap = document.getElementById("llmModelSelect");
+      if (wrap && !wrap.classList.contains("open")) ssToggleOpen("llmModelSelect");
+    }
+  } catch (err) {
+    toast(`拉取模型失败: ${err.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
   }
 }
 
@@ -6257,11 +6357,13 @@ async function openLlmKeyModal(keyId = null) {
     document.getElementById("llmKeyName").value = existing.name || "";
     document.getElementById("llmApiFormat").value = existing.api_format || "openai";
     document.getElementById("llmBaseUrl").value = existing.base_url || "";
-    document.getElementById("llmDefaultModel").value = existing.default_model || "";
     document.getElementById("llmNotes").value = existing.notes || "";
     document.getElementById("llmIsActive").checked = !!existing.is_active;
     if (keyInp) keyInp.placeholder = `当前: ${existing.api_key_masked || "已加密"}，留空保持不变`;
     populateLlmProxySelect(existing.proxy_id || "");
+    state.llmModalModels = Array.isArray(existing.available_models) ? [...existing.available_models] : [];
+    state.llmModalSelectedModel = existing.default_model || "";
+    renderLlmModalModelSelect();
   } else {
     selectLlmProvider("openai", false);
     document.getElementById("llmIsActive").checked = true;
@@ -6282,10 +6384,13 @@ async function submitLlmKeyForm(e) {
     name: document.getElementById("llmKeyName").value.trim(),
     api_format: document.getElementById("llmApiFormat").value,
     base_url: document.getElementById("llmBaseUrl").value.trim(),
-    default_model: document.getElementById("llmDefaultModel").value.trim(),
+    default_model: (state.llmModalSelectedModel || "").trim(),
     is_active: document.getElementById("llmIsActive").checked,
     notes: document.getElementById("llmNotes").value.trim(),
   };
+  if (Array.isArray(state.llmModalModels) && state.llmModalModels.length) {
+    payload.available_models = state.llmModalModels;
+  }
 
   if (proxyVal) {
     payload.proxy_id = Number(proxyVal);
@@ -6379,17 +6484,88 @@ async function deleteLlmKey(keyId, name) {
   }
 }
 
+function renderLlmUsageModelSelect() {
+  const models = state.llmUsageModels || [];
+  const selected = state.llmUsageSelectedModel || "";
+  const opts = models.map((m) => ({ value: m, label: m }));
+  if (selected && !models.includes(selected)) {
+    opts.unshift({ value: selected, label: selected });
+  }
+  renderSearchSelect("llmUsageModelSelect", {
+    multiple: false,
+    allowCustom: true,
+    placeholder: "搜索或输入调用模型...",
+    emptyText: "输入自定义模型名",
+    options: opts,
+    value: selected,
+    onChange: (val) => {
+      state.llmUsageSelectedModel = val || "";
+      renderLlmUsageSnippet();
+    },
+  });
+}
+
+async function refreshLlmUsageModels(force = false) {
+  const kid = state.llmUsageKeyId;
+  if (!kid) return;
+  const btn = document.getElementById("llmUsageRefreshModelsBtn");
+  const metaEl = document.getElementById("llmUsageModelsMeta");
+  const oldText = btn ? btn.textContent : "刷新模型";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "同步中...";
+  }
+  try {
+    const mode = force ? "true" : "auto";
+    const res = await api(`/api/llm/keys/${kid}/models?refresh=${mode}`);
+    if (res && Array.isArray(res.models)) {
+      state.llmUsageModels = res.models;
+      if (!state.llmUsageSelectedModel && res.models.length) {
+        state.llmUsageSelectedModel = res.models[0];
+      }
+      renderLlmUsageModelSelect();
+      renderLlmUsageSnippet();
+      if (metaEl) {
+        const tsText = res.models_synced_at ? ` · 更新于 ${fmtDateTimeShort(res.models_synced_at)}` : "";
+        metaEl.textContent = `共 ${res.models.length} 个模型${tsText}`;
+      }
+      if (res.refreshed) {
+        await loadLlmKeys();
+        if (force) toast(res.message || `已同步 ${res.models.length} 个最新模型`, "success");
+      } else if (force && !res.ok) {
+        toast(res.message || "刷新模型列表失败", "error");
+      }
+    }
+  } catch (err) {
+    if (force) toast(`刷新模型失败: ${err.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+}
+
 function openLlmUsageModal(keyId) {
   const k = (state.llmKeys || []).find((x) => x.id === keyId);
   if (!k) return;
   state.llmUsageKeyId = keyId;
   state.llmUsageTab = "env";
+  state.llmUsageModels = Array.isArray(k.available_models) ? [...k.available_models] : [];
+  state.llmUsageSelectedModel = k.default_model || (state.llmUsageModels[0] || "");
   document.getElementById("llmUsageTitle").textContent = `客机接入示例 · ${k.name}`;
   document.getElementById("llmUsageSub").textContent = `${_llmProviderLabel(k.provider)} · ${_llmFormatLabel(k.api_format)} · ${k.use_proxy ? `代理: ${k.proxy_name}` : "直连"}`;
   document.getElementById("llmUsageBaseUrl").value = _llmRelayBaseForKey(k);
   document.getElementById("llmUsageToken").value = k.relay_token || "";
+  const metaEl = document.getElementById("llmUsageModelsMeta");
+  if (metaEl) {
+    const tsText = k.models_synced_at ? ` · 更新于 ${fmtDateTimeShort(k.models_synced_at)}` : "";
+    metaEl.textContent = state.llmUsageModels.length ? `共 ${state.llmUsageModels.length} 个模型${tsText}` : "正在检查最新模型...";
+  }
+  renderLlmUsageModelSelect();
   setLlmUsageTab("env");
   openModal("llmUsageModal");
+  refreshLlmUsageModels(false);
 }
 
 function setLlmUsageTab(tab) {
@@ -6407,7 +6583,7 @@ function renderLlmUsageSnippet() {
 
   const baseUrl = _llmRelayBaseForKey(k);
   const token = k.relay_token || "<YOUR_RELAY_TOKEN>";
-  const model = k.default_model || (k.api_format === "anthropic" ? "claude-sonnet-4-20250514" : "gpt-4o-mini");
+  const model = state.llmUsageSelectedModel || k.default_model || (k.api_format === "anthropic" ? "claude-sonnet-4-20250514" : "gpt-4o-mini");
   const fmt = k.api_format || "openai";
 
   let text = "";

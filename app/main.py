@@ -25,6 +25,8 @@ from app.auth import (
 )
 from app.config import BASE_PATH, MONITOR_INTERVAL, SCHEDULER_INTERVAL, UPLOAD_DIR, ensure_dirs
 from app.llm_gateway import (
+    fetch_upstream_models,
+    get_or_sync_llm_models,
     list_llm_providers,
     normalize_base_url,
     proxy_llm_request,
@@ -36,6 +38,7 @@ from app.models import (
     ChangePasswordRequest,
     LlmKeyCreate,
     LlmKeyUpdate,
+    LlmModelsFetchRequest,
     LoginRequest,
     McpKeyCreateRequest,
     McpKeyUpdateRequest,
@@ -2306,6 +2309,7 @@ def create_llm_key_api(
         "api_format": resolved["api_format"],
         "api_key": payload.api_key,
         "default_model": resolved["default_model"],
+        "available_models": payload.available_models or [],
         "proxy_id": payload.proxy_id,
         "is_active": payload.is_active,
         "notes": payload.notes,
@@ -2404,6 +2408,77 @@ async def test_llm_key_api(
     if not key_rec:
         raise HTTPException(status_code=404, detail="模型密钥不存在或无权访问")
     return await test_llm_connection(key_rec)
+
+
+@api_router.get("/api/llm/keys/{key_id}/models")
+async def get_llm_key_models_api(
+    key_id: int,
+    refresh: str = Query(default="auto", pattern="^(auto|true|false)$"),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    key_rec = db.get_llm_key(key_id, int(user["id"]), include_secrets=True, include_relay_token=False)
+    if not key_rec:
+        raise HTTPException(status_code=404, detail="模型密钥不存在或无权访问")
+    if refresh == "false":
+        cached = list(key_rec.get("available_models") or [])
+        return {
+            "ok": True,
+            "refreshed": False,
+            "models": cached,
+            "count": len(cached),
+            "default_model": key_rec.get("default_model") or "",
+            "models_synced_at": key_rec.get("models_synced_at"),
+        }
+    return await get_or_sync_llm_models(key_rec, force=(refresh == "true"))
+
+
+@api_router.post("/api/llm/models/fetch")
+async def fetch_llm_models_api(
+    payload: LlmModelsFetchRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    base_url = (payload.base_url or "").strip()
+    api_key = (payload.api_key or "").strip()
+    api_format = (payload.api_format or "openai").strip().lower()
+    proxy_id = payload.proxy_id
+    saved_key: Optional[Dict[str, Any]] = None
+
+    if payload.key_id is not None:
+        saved_key = db.get_llm_key(int(payload.key_id), int(user["id"]), include_secrets=True, include_relay_token=False)
+        if not saved_key:
+            raise HTTPException(status_code=404, detail="模型密钥不存在或无权访问")
+        if not base_url:
+            base_url = saved_key["base_url"]
+        if not api_key:
+            api_key = saved_key["api_key"]
+        if not payload.api_format:
+            api_format = saved_key.get("api_format") or "openai"
+
+    proxy_url = ""
+    proxy_username = ""
+    proxy_password = ""
+    proxy_name = ""
+    if proxy_id is not None:
+        px = db.get_proxy(int(proxy_id), include_password=True)
+        if not px:
+            raise HTTPException(status_code=400, detail="所选代理配置不存在")
+        proxy_url = px.get("url") or ""
+        proxy_username = px.get("username") or ""
+        proxy_password = px.get("password") or ""
+        proxy_name = px.get("name") or ""
+
+    res = await fetch_upstream_models(
+        base_url=base_url,
+        api_key=api_key,
+        api_format=api_format,
+        proxy_url=proxy_url,
+        proxy_username=proxy_username,
+        proxy_password=proxy_password,
+        proxy_name=proxy_name,
+    )
+    if res.get("ok") and saved_key is not None:
+        db.save_llm_key_models(int(saved_key["id"]), int(user["id"]), res.get("models") or [])
+    return res
 
 
 @api_router.api_route(

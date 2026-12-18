@@ -297,27 +297,74 @@ def _inject_upstream_auth(
         headers["authorization"] = f"Bearer {api_key}"
 
 
-async def test_llm_connection(key_record: Dict[str, Any], timeout: float = 15.0) -> Dict[str, Any]:
-    """Probe the upstream provider endpoint using the stored key and optional proxy."""
-    api_key = key_record.get("api_key") or ""
-    base_url = key_record.get("base_url") or ""
-    api_format = key_record.get("api_format") or "openai"
-    if not api_key or not base_url:
-        return {"ok": False, "message": "缺少上游接口地址或 API Key"}
+def _extract_model_ids(body: Any) -> List[str]:
+    """Extract normalized model IDs from OpenAI / Anthropic / Gemini / generic /models responses."""
+    raw_items: List[Any] = []
+    if isinstance(body, dict):
+        if isinstance(body.get("data"), list):
+            raw_items = body["data"]
+        elif isinstance(body.get("models"), list):
+            raw_items = body["models"]
+    elif isinstance(body, list):
+        raw_items = body
 
-    probe_path = "v1/models" if api_format == "anthropic" else "models"
-    if api_format == "gemini":
-        probe_path = "v1beta/models"
-    target_url = build_upstream_url(base_url, probe_path, api_format=api_format)
+    seen = set()
+    models: List[str] = []
+    for item in raw_items:
+        mid = ""
+        if isinstance(item, str):
+            mid = item.strip()
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or item.get("name") or item.get("model") or "").strip()
+        if mid.startswith("models/"):
+            mid = mid[len("models/"):]
+        if mid and mid not in seen:
+            seen.add(mid)
+            models.append(mid)
+    return models
+
+
+def is_models_cache_stale(models_synced_at: Optional[float], ttl_seconds: float = 86400.0) -> bool:
+    """Return True if model list was never synced, is older than ttl_seconds, or is from a previous local day."""
+    if not models_synced_at:
+        return True
+    now = time.time()
+    if (now - float(models_synced_at)) >= ttl_seconds:
+        return True
+    synced_day = time.localtime(float(models_synced_at))[:3]
+    today = time.localtime(now)[:3]
+    return synced_day < today
+
+
+async def fetch_upstream_models(
+    base_url: str,
+    api_key: str,
+    api_format: str = "openai",
+    proxy_url: str = "",
+    proxy_username: str = "",
+    proxy_password: str = "",
+    proxy_name: str = "",
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Fetch available model IDs from the upstream provider using base_url, api_key, and optional proxy."""
+    clean_key = (api_key or "").strip()
+    clean_base = (base_url or "").strip()
+    if not clean_key or not clean_base:
+        return {"ok": False, "models": [], "count": 0, "message": "缺少上游接口地址或 API Key"}
+
+    try:
+        clean_base = normalize_base_url(clean_base)
+    except ValueError as exc:
+        return {"ok": False, "models": [], "count": 0, "message": str(exc)}
+
+    fmt = (api_format or "openai").strip().lower()
+    probe_path = "v1/models" if fmt == "anthropic" else ("v1beta/models" if fmt == "gemini" else "models")
+    target_url = build_upstream_url(clean_base, probe_path, api_format=fmt)
 
     headers: Dict[str, str] = {"Accept": "application/json"}
-    _inject_upstream_auth(headers, api_key, api_format)
+    _inject_upstream_auth(headers, clean_key, fmt)
 
-    proxy_str = build_httpx_proxy_url(
-        key_record.get("proxy_url") or "",
-        key_record.get("proxy_username") or "",
-        key_record.get("proxy_password") or "",
-    )
+    proxy_str = build_httpx_proxy_url(proxy_url, proxy_username, proxy_password)
     client_kwargs: Dict[str, Any] = {
         "timeout": httpx.Timeout(timeout),
         "follow_redirects": True,
@@ -331,37 +378,123 @@ async def test_llm_connection(key_record: Dict[str, Any], timeout: float = 15.0)
             resp = await client.get(target_url, headers=headers)
         ms = round((time.perf_counter() - t0) * 1000, 1)
         if 200 <= resp.status_code < 300:
-            model_count = None
+            models: List[str] = []
             try:
-                body = resp.json()
-                if isinstance(body, dict) and isinstance(body.get("data"), list):
-                    model_count = len(body["data"])
-                elif isinstance(body, dict) and isinstance(body.get("models"), list):
-                    model_count = len(body["models"])
+                models = _extract_model_ids(resp.json())
             except Exception:
-                pass
-            extra = f"，发现 {model_count} 个模型" if model_count is not None else ""
-            via = f"，经代理 {key_record.get('proxy_name')}" if proxy_str and key_record.get("proxy_name") else ""
-            db.touch_llm_key_test(int(key_record["id"]), error="")
+                models = []
+            via = f"，经代理 {proxy_name}" if proxy_str and proxy_name else ""
             return {
                 "ok": True,
                 "status_code": resp.status_code,
                 "latency_ms": ms,
-                "message": f"连接成功 ({ms} ms{extra}{via})",
+                "models": models,
+                "count": len(models),
+                "message": f"获取成功 ({ms} ms，共 {len(models)} 个模型{via})",
             }
         snippet = (resp.text or "").strip().replace("\n", " ")[:220]
         msg = f"上游返回 HTTP {resp.status_code}: {snippet}" if snippet else f"上游返回 HTTP {resp.status_code}"
-        db.touch_llm_key_test(int(key_record["id"]), error=msg)
         return {
             "ok": False,
             "status_code": resp.status_code,
             "latency_ms": ms,
+            "models": [],
+            "count": 0,
             "message": msg,
         }
     except Exception as exc:
-        msg = f"连接失败: {exc}"
-        db.touch_llm_key_test(int(key_record["id"]), error=msg)
-        return {"ok": False, "message": msg}
+        return {"ok": False, "models": [], "count": 0, "message": f"连接失败: {exc}"}
+
+
+async def get_or_sync_llm_models(
+    key_record: Dict[str, Any],
+    force: bool = False,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Return stored model list for a key, auto-refreshing from upstream when empty, stale (new day / >24h), or forced."""
+    cached = list(key_record.get("available_models") or [])
+    synced_at = key_record.get("models_synced_at")
+    needs_refresh = force or (not cached) or is_models_cache_stale(synced_at)
+
+    if not needs_refresh:
+        return {
+            "ok": True,
+            "refreshed": False,
+            "models": cached,
+            "count": len(cached),
+            "default_model": key_record.get("default_model") or "",
+            "models_synced_at": synced_at,
+            "message": f"已加载缓存模型列表（共 {len(cached)} 个）",
+        }
+
+    res = await fetch_upstream_models(
+        base_url=key_record.get("base_url") or "",
+        api_key=key_record.get("api_key") or "",
+        api_format=key_record.get("api_format") or "openai",
+        proxy_url=key_record.get("proxy_url") or "",
+        proxy_username=key_record.get("proxy_username") or "",
+        proxy_password=key_record.get("proxy_password") or "",
+        proxy_name=key_record.get("proxy_name") or "",
+        timeout=timeout,
+    )
+    if res.get("ok"):
+        models = res.get("models") or []
+        saved = db.save_llm_key_models(int(key_record["id"]), int(key_record["owner_user_id"]), models)
+        return {
+            "ok": True,
+            "refreshed": True,
+            "models": models,
+            "count": len(models),
+            "default_model": key_record.get("default_model") or "",
+            "models_synced_at": (saved or {}).get("models_synced_at") or time.time(),
+            "latency_ms": res.get("latency_ms"),
+            "message": res.get("message") or f"已同步 {len(models)} 个模型",
+        }
+
+    db.touch_llm_key_test(int(key_record["id"]), error=res.get("message") or "")
+    return {
+        "ok": False,
+        "refreshed": False,
+        "fallback_cached": bool(cached),
+        "models": cached,
+        "count": len(cached),
+        "default_model": key_record.get("default_model") or "",
+        "models_synced_at": synced_at,
+        "message": res.get("message") or "拉取模型列表失败",
+    }
+
+
+async def test_llm_connection(key_record: Dict[str, Any], timeout: float = 15.0) -> Dict[str, Any]:
+    """Probe the upstream provider endpoint using the stored key and optional proxy, persisting fetched models."""
+    res = await fetch_upstream_models(
+        base_url=key_record.get("base_url") or "",
+        api_key=key_record.get("api_key") or "",
+        api_format=key_record.get("api_format") or "openai",
+        proxy_url=key_record.get("proxy_url") or "",
+        proxy_username=key_record.get("proxy_username") or "",
+        proxy_password=key_record.get("proxy_password") or "",
+        proxy_name=key_record.get("proxy_name") or "",
+        timeout=timeout,
+    )
+    if res.get("ok"):
+        models = res.get("models") or []
+        db.save_llm_key_models(int(key_record["id"]), int(key_record["owner_user_id"]), models)
+        via = f"，经代理 {key_record.get('proxy_name')}" if key_record.get("proxy_url") and key_record.get("proxy_name") else ""
+        return {
+            "ok": True,
+            "status_code": res.get("status_code"),
+            "latency_ms": res.get("latency_ms"),
+            "models": models,
+            "count": len(models),
+            "message": f"连接成功 ({res.get('latency_ms')} ms，已同步 {len(models)} 个模型{via})",
+        }
+    db.touch_llm_key_test(int(key_record["id"]), error=res.get("message") or "")
+    return {
+        "ok": False,
+        "status_code": res.get("status_code"),
+        "latency_ms": res.get("latency_ms"),
+        "message": res.get("message") or "连接失败",
+    }
 
 
 async def proxy_llm_request(request: Request, subpath: str):

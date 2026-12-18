@@ -1318,6 +1318,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
 #serverDetailModal .modal { height: min(820px, 88vh); }
 #logModal .modal { height: min(660px, 86vh); }
 #schedulerInfoModal .modal { height: min(560px, 84vh); }
+#proxyModal { z-index: 240; }
 #proxyModal .modal { height: min(560px, 84vh); }
 .proxy-select-row {
   display: flex;
@@ -3107,6 +3108,9 @@ html.needs-auth .auth-overlay {
 }
 
 /* Unified Confirm Modal */
+#confirmModal {
+  z-index: 260;
+}
 #confirmModal .modal {
   width: min(440px, 92vw);
   height: auto;

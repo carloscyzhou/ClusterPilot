@@ -192,6 +192,7 @@ class LlmKeyCreate(BaseModel):
     api_format: Optional[str] = Field(default=None, pattern="^(openai|anthropic|gemini|custom)$")
     api_key: str = Field(..., min_length=1, max_length=2048)
     default_model: str = Field(default="", max_length=200)
+    available_models: Optional[List[str]] = None
     proxy_id: Optional[int] = None
     is_active: bool = True
     notes: str = Field(default="", max_length=1000)
@@ -204,8 +205,17 @@ class LlmKeyUpdate(BaseModel):
     api_format: Optional[str] = Field(default=None, pattern="^(openai|anthropic|gemini|custom)$")
     api_key: Optional[str] = Field(default=None, max_length=2048)
     default_model: Optional[str] = Field(default=None, max_length=200)
+    available_models: Optional[List[str]] = None
     proxy_id: Optional[int] = None
     clear_proxy: bool = False
     is_active: Optional[bool] = None
     rotate_relay_token: bool = False
     notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class LlmModelsFetchRequest(BaseModel):
+    key_id: Optional[int] = None
+    base_url: str = Field(default="", max_length=500)
+    api_key: str = Field(default="", max_length=2048)
+    api_format: str = Field(default="openai", pattern="^(openai|anthropic|gemini|custom)$")
+    proxy_id: Optional[int] = None

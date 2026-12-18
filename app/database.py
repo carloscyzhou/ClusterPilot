@@ -264,6 +264,8 @@ def init_db() -> None:
                 relay_token_hash TEXT NOT NULL UNIQUE,
                 relay_token_prefix TEXT NOT NULL DEFAULT '',
                 default_model TEXT NOT NULL DEFAULT '',
+                models_json TEXT NOT NULL DEFAULT '[]',
+                models_synced_at REAL,
                 proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL,
                 is_active INTEGER NOT NULL DEFAULT 1,
                 request_count INTEGER NOT NULL DEFAULT 0,
@@ -326,6 +328,8 @@ def init_db() -> None:
         _ensure_column(conn, "tasks", "queue_order", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "tasks", "consumed_cu", "REAL NOT NULL DEFAULT 0")
         _ensure_column(conn, "tasks", "assigned_server_name", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "llm_keys", "models_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "llm_keys", "models_synced_at", "REAL")
 
         # Backfill assigned_server_name on historical tasks and purge dead released Colab VMs
         conn.execute(
@@ -2071,12 +2075,26 @@ def _generate_llm_relay_token() -> tuple[str, str, str, str]:
     return raw, encrypt_secret(raw), hash_token(raw), raw[:14] + "..."
 
 
+def _clean_llm_models_list(raw: Any) -> List[str]:
+    if not isinstance(raw, list):
+        return []
+    seen = set()
+    cleaned: List[str] = []
+    for item in raw:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+    return cleaned
+
+
 def _llm_key_row_to_dict(
     row: sqlite3.Row,
     proxies_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
     include_secrets: bool = False,
     include_relay_token: bool = True,
 ) -> Dict[str, Any]:
+    keys = row.keys()
     proxy_id = row["proxy_id"]
     proxy_name = ""
     proxy_url = ""
@@ -2090,6 +2108,9 @@ def _llm_key_row_to_dict(
         if include_secrets and px.get("password_enc"):
             proxy_password = decrypt_secret(px["password_enc"])
 
+    available_models = _clean_llm_models_list(_loads(row["models_json"], [])) if "models_json" in keys else []
+    models_synced_at = row["models_synced_at"] if "models_synced_at" in keys else None
+
     data: Dict[str, Any] = {
         "id": row["id"],
         "owner_user_id": row["owner_user_id"],
@@ -2100,6 +2121,8 @@ def _llm_key_row_to_dict(
         "api_key_masked": row["api_key_masked"],
         "relay_token_prefix": row["relay_token_prefix"],
         "default_model": row["default_model"],
+        "available_models": available_models,
+        "models_synced_at": models_synced_at,
         "proxy_id": proxy_id,
         "proxy_name": proxy_name,
         "proxy_url": proxy_url,
@@ -2165,6 +2188,8 @@ def create_llm_key(owner_user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
     proxy_id = data.get("proxy_id")
     if proxy_id is not None:
         proxy_id = int(proxy_id)
+    models = _clean_llm_models_list(data.get("available_models"))
+    models_synced_at = now if models else None
 
     with db_session() as conn:
         cur = conn.execute(
@@ -2173,9 +2198,10 @@ def create_llm_key(owner_user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                 owner_user_id, provider, name, base_url, api_format,
                 api_key_enc, api_key_masked,
                 relay_token_enc, relay_token_hash, relay_token_prefix,
-                default_model, proxy_id, is_active, notes, created_at, updated_at
+                default_model, models_json, models_synced_at,
+                proxy_id, is_active, notes, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 int(owner_user_id),
@@ -2189,6 +2215,8 @@ def create_llm_key(owner_user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
                 relay_hash,
                 relay_prefix,
                 str(data.get("default_model") or "").strip(),
+                json.dumps(models, ensure_ascii=False),
+                models_synced_at,
                 proxy_id,
                 1 if data.get("is_active", True) else 0,
                 str(data.get("notes") or "").strip(),
@@ -2244,6 +2272,13 @@ def update_llm_key(key_id: int, owner_user_id: int, updates: Dict[str, Any]) -> 
         values.append(relay_hash)
         fields.append("relay_token_prefix = ?")
         values.append(relay_prefix)
+
+    if "available_models" in updates and updates["available_models"] is not None:
+        models = _clean_llm_models_list(updates["available_models"])
+        fields.append("models_json = ?")
+        values.append(json.dumps(models, ensure_ascii=False))
+        fields.append("models_synced_at = ?")
+        values.append(_now())
 
     if not fields:
         return get_llm_key(key_id, owner_user_id)
@@ -2322,3 +2357,25 @@ def touch_llm_key_test(key_id: int, error: str = "") -> None:
             "UPDATE llm_keys SET last_error = ?, updated_at = ? WHERE id = ?",
             ((error or "")[:500], _now(), int(key_id)),
         )
+
+
+def save_llm_key_models(key_id: int, owner_user_id: int, models: List[str]) -> Optional[Dict[str, Any]]:
+    cleaned = _clean_llm_models_list(models)
+    now = _now()
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            UPDATE llm_keys
+            SET models_json = ?, models_synced_at = ?, last_error = '', updated_at = ?
+            WHERE id = ? AND owner_user_id = ?
+            """,
+            (json.dumps(cleaned, ensure_ascii=False), now, now, int(key_id), int(owner_user_id)),
+        )
+        if cur.rowcount == 0:
+            return None
+        proxies_map = _proxies_map_conn(conn)
+        row = conn.execute(
+            "SELECT * FROM llm_keys WHERE id = ? AND owner_user_id = ?",
+            (int(key_id), int(owner_user_id)),
+        ).fetchone()
+        return _llm_key_row_to_dict(row, proxies_by_id=proxies_map, include_secrets=False, include_relay_token=True) if row else None
