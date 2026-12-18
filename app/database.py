@@ -1918,11 +1918,10 @@ def update_colab_account_meta(account_id: int, updates: Dict[str, Any]) -> Optio
 
 
 def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
-    """Return None for admin (all visible), or a set of server IDs owned by user, in user's resource groups, or dynamically provisioned from visible Colab accounts."""
+    """Return None for admin (all visible), or a set of server IDs owned by user, in user's resource groups (non-Colab), or running user's own Colab tasks."""
     if not user or user.get("role") == "admin":
         return None
     uid = int(user["id"])
-    vis_colabs = get_visible_colab_account_ids_for_user(user) or set()
     with db_session() as conn:
         owned = conn.execute("SELECT id FROM servers WHERE owner_user_id = ?", (uid,)).fetchall()
         grouped = conn.execute(
@@ -1930,17 +1929,11 @@ def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
             SELECT DISTINCT r.resource_id AS id
             FROM resource_group_resources r
             JOIN resource_group_members m ON m.group_id = r.group_id
-            WHERE m.user_id = ? AND r.resource_type = 'server'
+            JOIN servers s ON s.id = r.resource_id
+            WHERE m.user_id = ? AND r.resource_type = 'server' AND COALESCE(s.provider, 'ssh') != 'colab'
             """,
             (uid,),
         ).fetchall()
-        colab_srvs = []
-        if vis_colabs:
-            ph = ",".join("?" for _ in vis_colabs)
-            colab_srvs = conn.execute(
-                f"SELECT id FROM servers WHERE provider = 'colab' AND colab_account_id IN ({ph})",
-                tuple(int(x) for x in vis_colabs),
-            ).fetchall()
         task_colab_srvs = conn.execute(
             """
             SELECT DISTINCT s.id AS id
@@ -1950,7 +1943,7 @@ def get_visible_server_ids_for_user(user: Dict[str, Any]) -> Optional[set]:
             """,
             (uid,),
         ).fetchall()
-    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped} | {int(r["id"]) for r in colab_srvs} | {int(r["id"]) for r in task_colab_srvs}
+    return {int(r["id"]) for r in owned} | {int(r["id"]) for r in grouped} | {int(r["id"]) for r in task_colab_srvs}
 
 
 def get_visible_colab_account_ids_for_user(user: Dict[str, Any]) -> Optional[set]:

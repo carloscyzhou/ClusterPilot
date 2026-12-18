@@ -3363,12 +3363,31 @@ function renderDashboard() {
       const isColab = srv.provider === "colab";
       const canManageSrv = !!(state.user && (state.user.role === "admin" || srv.owner_user_id === state.user.id));
       const colabEmail = srv.colab_account_email || ((state.colabAccounts || []).find((a) => Number(a.id) === Number(srv.colab_account_id)) || {}).email || "";
+      const ownerLabel = srv.owner_display_name || srv.owner_username || "-";
       const subAddrHtml = isColab
-        ? `Google 账号: ${esc(colabEmail || "-")}${srv.owner_display_name || srv.owner_username ? ` · ${esc(srv.owner_display_name || srv.owner_username)}` : ""}`
+        ? `使用账号: ${esc(colabEmail || "-")} · 创建人: ${esc(ownerLabel)}`
         : `${esc(srv.username)}@${esc(srv.host)}:${srv.port}`;
-      const topRightMetaHtml = isColab
-        ? `<span class="mono" style="color:var(--text-muted);font-size:12px;">${Number(srv.colab_auto_stop_minutes || 0) > 0 ? `空闲 ${srv.colab_auto_stop_minutes}m 释放` : "手动释放"}</span>`
-        : releaseBadgeHtml(srv);
+      let topRightMetaHtml = "";
+      if (isColab) {
+        if (activeTasksCnt === 0) {
+          const autoStopMin = Number(srv.colab_auto_stop_minutes || 0);
+          if (autoStopMin > 0) {
+            const baseTs = Number(srv.idle_since || srv.updated_at || srv.created_at || 0);
+            const remSec = baseTs ? Math.round(baseTs + autoStopMin * 60 - Date.now() / 1000) : autoStopMin * 60;
+            let remText = "即将释放";
+            if (remSec > 0) {
+              const mins = Math.floor(remSec / 60);
+              const secs = remSec % 60;
+              remText = mins > 0 ? (secs > 0 ? `剩 ${mins}m ${secs}s 释放` : `剩 ${mins}m 释放`) : `剩 ${secs}s 释放`;
+            }
+            topRightMetaHtml = `<span class="mono" style="color:var(--text-muted);font-size:12px;">${remText}</span>`;
+          } else {
+            topRightMetaHtml = `<span class="mono" style="color:var(--text-muted);font-size:12px;">手动释放</span>`;
+          }
+        }
+      } else {
+        topRightMetaHtml = releaseBadgeHtml(srv);
+      }
 
       const occEnabled = !srv.occupancy_config || srv.occupancy_config.enabled !== false;
       const occPill = isColab

@@ -734,6 +734,8 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
                 continue
             if req_acc_id and int(s.get("colab_account_id") or 0) != int(req_acc_id):
                 continue
+            if creator_uid and int(s.get("owner_user_id") or 0) != int(creator_uid):
+                continue
             if len(db.list_active_tasks_on_server(int(s["id"]))) == 0:
                 _sync_task_actual_colab_accel(task, spec, raw_spec)
                 return s, ""

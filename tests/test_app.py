@@ -972,3 +972,62 @@ def test_colab_idle_auto_stop_and_orphan_release(client, monkeypatch):
     assert "ep-race-03" in unassigned
     assert all(s["name"] != "colab-t4-race-orphan" for s in db.list_servers())
 
+
+def test_colab_instance_visibility_isolated_per_user(client: TestClient):
+    from app import database as db
+
+    admin_h = _login_headers(client)
+    u1 = client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "u_colab_a", "password": "pass-a", "display_name": "UserA", "role": "member"},
+    ).json()
+    u2 = client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "u_colab_b", "password": "pass-b", "display_name": "UserB", "role": "member"},
+    ).json()
+
+    acc = db.upsert_colab_account({"email": "shared-colab@example.com", "display_name": "SharedColab"})
+    rg = db.create_resource_group("shared-colab-rg", "shared")
+    db.update_resource_group(rg["id"], {"member_ids": [u1["id"], u2["id"]], "colab_ids": [acc["id"]]})
+
+    s_a = db.create_server({
+        "name": "colab-t4-user-a",
+        "host": "colab-runtime",
+        "port": 22,
+        "username": "root",
+        "auth_type": "key",
+        "provider": "colab",
+        "colab_account_id": acc["id"],
+        "colab_endpoint": "ep-user-a",
+        "colab_accelerator": "T4",
+        "owner_user_id": u1["id"],
+        "owner_username": "u_colab_a",
+    })
+    s_b = db.create_server({
+        "name": "colab-t4-user-b",
+        "host": "colab-runtime",
+        "port": 22,
+        "username": "root",
+        "auth_type": "key",
+        "provider": "colab",
+        "colab_account_id": acc["id"],
+        "colab_endpoint": "ep-user-b",
+        "colab_accelerator": "T4",
+        "owner_user_id": u2["id"],
+        "owner_username": "u_colab_b",
+    })
+
+    h_a = _login_headers(client, "u_colab_a", "pass-a")
+    h_b = _login_headers(client, "u_colab_b", "pass-b")
+
+    names_a = {s["name"] for s in client.get(f"{PREFIX}/api/servers", headers=h_a).json()}
+    names_b = {s["name"] for s in client.get(f"{PREFIX}/api/servers", headers=h_b).json()}
+    names_admin = {s["name"] for s in client.get(f"{PREFIX}/api/servers", headers=admin_h).json()}
+
+    assert s_a["name"] in names_a and s_b["name"] not in names_a
+    assert s_b["name"] in names_b and s_a["name"] not in names_b
+    assert s_a["name"] in names_admin and s_b["name"] in names_admin
+
+
