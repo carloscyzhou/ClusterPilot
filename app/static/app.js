@@ -3430,6 +3430,7 @@ function renderDashboard() {
           ${occPill}
           ${envErrBadge}
           <button class="btn btn-xs" onclick="openWebSsh(${srv.id}, event)">SSH</button>
+          <button class="btn btn-xs" onclick="openServerUploadModal(${srv.id}, event)">上传</button>
           ${colabReleaseBtn}
         </div>
         <div class="meter-row">
@@ -3694,6 +3695,7 @@ function renderServersTable() {
               : ""}
             <button class="btn btn-xs btn-primary" onclick="openServerDetail(${s.id})">详情</button>
             <button class="btn btn-xs" onclick="openWebSsh(${s.id})">SSH</button>
+            <button class="btn btn-xs" onclick="openServerUploadModal(${s.id})">上传</button>
             <button class="btn btn-xs" onclick="testServer(${s.id})">测试</button>
             ${canManage ? `<button class="btn btn-xs" onclick="openServerModal(${s.id})">编辑</button><button class="btn btn-xs btn-danger" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删除</button>` : ""}
           </div>
@@ -5464,6 +5466,104 @@ function populateTaskColabAccounts(selectedId = "") {
   populateTaskColabAccelerators();
 }
 
+function openServerUploadModal(serverId, ev) {
+  if (ev) ev.stopPropagation();
+  const srv = (state.servers || []).find((s) => s.id === serverId);
+  if (!srv) return;
+  document.getElementById("serverUploadId").value = String(srv.id);
+  document.getElementById("serverUploadTitle").textContent = `上传文件 - ${srv.name}`;
+  document.getElementById("serverUploadDir").value = srv.work_dir || "~/clusterpilot_tasks";
+  const fileInput = document.getElementById("serverUploadFiles");
+  if (fileInput) fileInput.value = "";
+  document.getElementById("serverUploadSelectionInfo").textContent = "支持同时选择多个文件";
+  const statusEl = document.getElementById("serverUploadStatus");
+  statusEl.textContent = "";
+  statusEl.style.color = "var(--text-muted)";
+  const btn = document.getElementById("serverUploadSubmitBtn");
+  btn.disabled = false;
+  btn.textContent = "开始上传";
+  openModal("serverUploadModal");
+}
+
+function updateServerUploadSelection() {
+  const fileInput = document.getElementById("serverUploadFiles");
+  const infoEl = document.getElementById("serverUploadSelectionInfo");
+  const files = fileInput && fileInput.files ? Array.from(fileInput.files) : [];
+  if (!files.length) {
+    infoEl.textContent = "支持同时选择多个文件";
+    return;
+  }
+  const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+  const sizeStr = totalBytes >= 1024 * 1024
+    ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`
+    : totalBytes >= 1024
+      ? `${(totalBytes / 1024).toFixed(1)} KB`
+      : `${totalBytes} B`;
+  infoEl.textContent = `已选 ${files.length} 个文件，共 ${sizeStr}`;
+}
+
+async function submitServerUpload(ev) {
+  ev.preventDefault();
+  const serverId = Number(document.getElementById("serverUploadId").value);
+  const remoteDir = (document.getElementById("serverUploadDir").value || "").trim();
+  const fileInput = document.getElementById("serverUploadFiles");
+  const files = fileInput && fileInput.files ? Array.from(fileInput.files) : [];
+  if (!files.length) {
+    toast("请先选择要上传的文件", "error");
+    return;
+  }
+  const btn = document.getElementById("serverUploadSubmitBtn");
+  const statusEl = document.getElementById("serverUploadStatus");
+  btn.disabled = true;
+  btn.textContent = "上传中...";
+  statusEl.style.color = "#93c5fd";
+  statusEl.textContent = "正在传输到平台...";
+
+  const fd = new FormData();
+  fd.append("remote_dir", remoteDir);
+  for (const f of files) {
+    fd.append("files", f, f.name);
+  }
+
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${BASE_PATH}/api/servers/${serverId}/upload`);
+      const tok = localStorage.getItem("cp_token");
+      if (tok) xhr.setRequestHeader("Authorization", `Bearer ${tok}`);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+          statusEl.textContent = pct < 100 ? `正在上传 ${pct}%...` : "已传至平台，正在写入客机...";
+        }
+      };
+      xhr.onload = () => {
+        let data = null;
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data || { ok: true });
+        } else {
+          reject(new Error((data && (data.detail || data.error)) || `HTTP ${xhr.status}`));
+        }
+      };
+      xhr.onerror = () => reject(new Error("网络错误"));
+      xhr.send(fd);
+    });
+    const cnt = (res.files || []).length;
+    statusEl.style.color = "#34d399";
+    statusEl.textContent = `已上传 ${cnt} 个文件至 ${res.remote_dir || remoteDir}`;
+    toast(`已上传 ${cnt} 个文件到客机`, "success");
+    closeModal("serverUploadModal");
+  } catch (err) {
+    statusEl.style.color = "#f87171";
+    statusEl.textContent = `上传失败: ${err.message}`;
+    toast(`上传失败: ${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "开始上传";
+  }
+}
+
 function toggleColabAccountRow(accountId) {
   if (!state.expandedColabAccounts) state.expandedColabAccounts = new Set();
   if (state.expandedColabAccounts.has(accountId)) {
@@ -5531,6 +5631,7 @@ function renderColabModalContent() {
                   <div class="action-row">
                     <button type="button" class="btn btn-xs btn-primary" onclick="openServerDetail(${s.id})">详情</button>
                     <button type="button" class="btn btn-xs" onclick="openWebSsh(${s.id})">SSH</button>
+                    <button type="button" class="btn btn-xs" onclick="openServerUploadModal(${s.id}, event)">上传</button>
                     ${canRel ? `<button type="button" class="btn btn-xs btn-warning" onclick="stopColabServer(${s.id}, '${esc(s.name)}')">释放</button>` : ""}
                   </div>
                 </div>`;

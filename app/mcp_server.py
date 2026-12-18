@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from app import __version__
-MCP_TOOLS_VERSION = "2.7.0"
+MCP_TOOLS_VERSION = "2.8.0"
 _NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
@@ -301,6 +301,20 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "upload_remote_file",
+        "description": "上传文本或 base64 编码的文件内容到指定客机的目标路径（自动创建父目录，最大 10MB）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "integer", "description": "目标客机 ID"},
+                "remote_path": {"type": "string", "description": "远程文件路径（支持绝对路径、~/ 路径或相对于客机 work_dir 的路径）"},
+                "content": {"type": "string", "description": "文件内容（text 模式为 UTF-8 文本，base64 模式为 base64 字符串）"},
+                "encoding": {"type": "string", "enum": ["text", "base64"], "default": "text", "description": "内容编码：text 或 base64"},
+            },
+            "required": ["server_id", "remote_path", "content"],
+        },
+    },
+    {
         "name": "run_remote_command",
         "description": "【仅限只读诊断探查】在指定客机上执行瞬时只读状态检查命令（如 ls/cat/head/tail/nvidia-smi/df/ps/git status，上限 25 秒）。严禁用于执行训练、渲染、编译、环境安装（pip/apt/conda install）或后台任务（nohup/tmux/&），违者会被系统直接拒绝报错！任何计算、渲染、脚本执行或环境配置工作必须使用 create_task 提交。",
         "inputSchema": {
@@ -411,6 +425,7 @@ _TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "control_occupancy": {"title": "控制空闲占用程序", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "refresh_colab_accounts": {"title": "刷新 Colab 余额", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
     "reorder_task_queue": {"title": "调整任务队列顺序", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "upload_remote_file": {"title": "上传文件到客机", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     # --- Destructive (高风险/删除与停机类) ---
     "remove_server": {"title": "删除算力节点", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     "control_task": {"title": "控制任务生命周期", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
@@ -956,6 +971,70 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             res_obj["sha256"] = sha256_val
         return res_obj
 
+    if name == "upload_remote_file":
+        import base64
+        import os as _os
+        import posixpath
+        import tempfile
+
+        server_id = int(args["server_id"])
+        req_path = str(args.get("remote_path") or "").strip()
+        if not req_path:
+            return {"ok": False, "error": "remote_path 不能为空"}
+        server = db.get_server(server_id, include_password=True)
+        if not server:
+            return {"ok": False, "error": f"服务器 {server_id} 不存在"}
+        if not is_admin and act_user:
+            vis = db.get_visible_server_ids_for_user(act_user)
+            if vis is not None and server_id not in vis:
+                return {"ok": False, "error": "无权访问该算力节点"}
+        enc = str(args.get("encoding") or "text").lower()
+        raw_content = args.get("content")
+        if raw_content is None:
+            return {"ok": False, "error": "content 不能为空"}
+        try:
+            if enc == "base64":
+                data_bytes = base64.b64decode(str(raw_content))
+            else:
+                data_bytes = str(raw_content).encode("utf-8")
+        except Exception as exc:
+            return {"ok": False, "error": f"文件内容解码失败: {exc}"}
+        if len(data_bytes) > 10 * 1024 * 1024:
+            return {"ok": False, "error": "单次 MCP 上传文件不能超过 10MB"}
+
+        base_dir = server.get("work_dir") or "~/clusterpilot_tasks"
+        target_file = req_path if req_path.startswith("/") or req_path.startswith("~") else posixpath.join(base_dir, req_path)
+        resolved = ssh_manager.resolve_remote_path(server, target_file)
+        parent_dir = posixpath.dirname(resolved)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False) as tf:
+                tf.write(data_bytes)
+                tmp_path = tf.name
+            if parent_dir:
+                ssh_manager.ensure_remote_dir(server, parent_dir)
+            ssh_manager.upload_file(server, tmp_path, resolved)
+        finally:
+            if tmp_path and _os.path.exists(tmp_path):
+                try:
+                    _os.remove(tmp_path)
+                except Exception:
+                    pass
+        audit_actor(
+            act,
+            "server.upload",
+            target_type="server",
+            target_id=server_id,
+            target_name=server["name"],
+            detail=f"path={resolved} bytes={len(data_bytes)}",
+        )
+        return {
+            "ok": True,
+            "server_id": server_id,
+            "remote_path": resolved,
+            "size_bytes": len(data_bytes),
+        }
+
     if name == "run_remote_command":
         import shlex
         server_id = int(args["server_id"])
@@ -1173,8 +1252,9 @@ def handle_mcp_message(
                 _NOTIFIED_MCP_ACTORS.add(actor_key)
                 notice_text = (
                     f"[系统通知] ClusterPilot MCP 工具已更新至 v{MCP_TOOLS_VERSION}："
-                    "1) Colab 显卡/TPU 列表现支持从 Google Colab user-info/ccu-info 动态同步并缓存，create_task 放宽 colab_accelerator 静态枚举限制（自动兼容 Google 新上线显卡）；"
-                    "2) 全部 26 个工具均带标准 MCP ToolAnnotations 权限分类（只读 / 编辑 / 高风险删停），统一 JSON 错误格式并优化 Colab 首连超时重试与失败自动释放；"
+                    "1) 新增 upload_remote_file 工具，支持通过 MCP 直接上传文本或 base64 文件到客机指定路径（与 Web 端「上传」按钮同步）；"
+                    "2) Colab 显卡/TPU 列表支持动态同步并缓存，create_task 放宽 colab_accelerator 静态枚举限制；"
+                    "3) 全部 27 个工具均带标准 MCP ToolAnnotations 权限分类（只读 / 编辑 / 高风险删停）；"
                     "请刷新 MCP 工具列表以加载最新定义。"
                 )
                 if isinstance(data, dict):

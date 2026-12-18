@@ -875,6 +875,95 @@ async def create_server(
     return server
 
 
+@api_router.post("/api/servers/{server_id}/upload")
+async def upload_files_to_server(
+    server_id: int,
+    request: Request,
+    files: List[UploadFile] = File(...),
+    remote_dir: str = Form(""),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    import posixpath
+    import uuid as _uuid
+
+    server = db.get_server(server_id, include_password=True)
+    if not server:
+        raise HTTPException(status_code=404, detail="服务器不存在")
+    if user.get("role") != "admin":
+        vis = db.get_visible_server_ids_for_user(user)
+        if vis is not None and server_id not in vis:
+            raise HTTPException(status_code=403, detail="无权访问该算力节点")
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少选择一个文件")
+
+    target_dir = (remote_dir or "").strip() or (server.get("work_dir") or "~/clusterpilot_tasks")
+    tmp_paths: List[str] = []
+    staged: List[tuple[str, str, int]] = []
+    try:
+        for uf in files:
+            raw_name = (uf.filename or "").strip()
+            safe_name = os.path.basename(raw_name.replace("\\", "/"))
+            if not safe_name or safe_name in (".", ".."):
+                continue
+            tmp_file = os.path.join(UPLOAD_DIR, f"srv_upload_{server_id}_{_uuid.uuid4().hex}_{safe_name}")
+            size = 0
+            with open(tmp_file, "wb") as out_f:
+                while True:
+                    chunk = await uf.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    size += len(chunk)
+            tmp_paths.append(tmp_file)
+            staged.append((safe_name, tmp_file, size))
+
+        if not staged:
+            raise HTTPException(status_code=400, detail="没有有效的上传文件")
+
+        def _do_upload() -> tuple[str, List[Dict[str, Any]]]:
+            resolved_dir = ssh_manager.resolve_remote_path(server, target_dir)
+            ssh_manager.ensure_remote_dir(server, resolved_dir)
+            uploaded_list: List[Dict[str, Any]] = []
+            for fname, lpath, fsize in staged:
+                rpath = posixpath.join(resolved_dir, fname)
+                ssh_manager.upload_file(server, lpath, rpath)
+                uploaded_list.append({
+                    "filename": fname,
+                    "remote_path": rpath,
+                    "size_bytes": fsize,
+                })
+            return resolved_dir, uploaded_list
+
+        resolved_dir, uploaded_list = await asyncio.to_thread(_do_upload)
+        audit_web(
+            user,
+            "server.upload",
+            target_type="server",
+            target_id=server_id,
+            target_name=server["name"],
+            detail=f"dir={resolved_dir}, count={len(uploaded_list)}, files={','.join(x['filename'] for x in uploaded_list[:5])}",
+            request=request,
+        )
+        return {
+            "ok": True,
+            "server_id": server_id,
+            "server_name": server["name"],
+            "remote_dir": resolved_dir,
+            "files": uploaded_list,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"上传失败: {exc}")
+    finally:
+        for p in tmp_paths:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+
 @api_router.get("/api/servers/{server_id}")
 def get_server(server_id: int, _user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     server = db.get_server(server_id)

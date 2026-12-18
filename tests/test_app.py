@@ -726,7 +726,7 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     )
     assert r_list.status_code == 200
     tools = r_list.json()["result"]["tools"]
-    assert len(tools) == 26
+    assert len(tools) == 27
     by_name = {t["name"]: t for t in tools}
     for t in tools:
         ann = t.get("annotations")
@@ -740,11 +740,11 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     assert by_name["delete_task"]["annotations"]["destructiveHint"] is True
     assert by_name["stop_colab_server"]["annotations"]["destructiveHint"] is True
 
-    # 2. First call injects _mcp_update_notice with v2.7.0; second call does not
+    # 2. First call injects _mcp_update_notice with v2.8.0; second call does not
     d1, err1 = mcp_call("list_proxies", {}, req_id=101)
     assert not err1
     assert "_mcp_update_notice" in d1
-    assert "v2.7.0" in d1["_mcp_update_notice"]
+    assert "v2.8.0" in d1["_mcp_update_notice"]
     d2, err2 = mcp_call("list_proxies", {}, req_id=102)
     assert not err2
     assert "_mcp_update_notice" not in d2
@@ -819,6 +819,48 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     assert d_colab["available_gpus"][0] == "B200"
     assert "V7E1" in d_colab["available_tpus"]
     assert d_colab["accounts"][0]["eligible_gpus"][0] == "B200"
+
+    # 8. Server file upload (Web API + MCP upload_remote_file)
+    from app.ssh_manager import ssh_manager as _sshm
+    uploaded_records = []
+    orig_resolve = _sshm.resolve_remote_path
+    orig_ensure = _sshm.ensure_remote_dir
+    orig_upload = _sshm.upload_file
+    try:
+        _sshm.resolve_remote_path = lambda srv, p: p.replace("~", "/root")
+        _sshm.ensure_remote_dir = lambda srv, d: None
+        def _fake_upload(srv, local_path, remote_path, normalize_lf=None):
+            with open(local_path, "rb") as f:
+                uploaded_records.append((remote_path, f.read()))
+            return remote_path
+        _sshm.upload_file = _fake_upload
+
+        r_up = client.post(
+            f"{PREFIX}/api/servers/{sid}/upload",
+            headers=admin_h,
+            data={"remote_dir": "~/datasets"},
+            files=[("files", ("sample.txt", b"hello-upload", "text/plain"))],
+        )
+        assert r_up.status_code == 200
+        up_body = r_up.json()
+        assert up_body["ok"] is True
+        assert up_body["remote_dir"] == "/root/datasets"
+        assert up_body["files"][0]["remote_path"] == "/root/datasets/sample.txt"
+        assert uploaded_records[-1] == ("/root/datasets/sample.txt", b"hello-upload")
+
+        d_mcp_up, err_up = mcp_call(
+            "upload_remote_file",
+            {"server_id": sid, "remote_path": "~/datasets/from_mcp.txt", "content": "mcp-data"},
+            req_id=111,
+        )
+        assert not err_up
+        assert d_mcp_up["ok"] is True
+        assert d_mcp_up["remote_path"] == "/root/datasets/from_mcp.txt"
+        assert uploaded_records[-1] == ("/root/datasets/from_mcp.txt", b"mcp-data")
+    finally:
+        _sshm.resolve_remote_path = orig_resolve
+        _sshm.ensure_remote_dir = orig_ensure
+        _sshm.upload_file = orig_upload
 
 
 def test_colab_idle_auto_stop_and_orphan_release(client, monkeypatch):

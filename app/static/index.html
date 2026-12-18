@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261218c" />
+  <link rel="stylesheet" href="static/styles.css?v=20261218d" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -1274,6 +1274,35 @@
     </div>
   </div>
 
+  <!-- Modal: Upload Files to Server -->
+  <div class="modal-backdrop" id="serverUploadModal">
+    <div class="modal" style="max-width:520px;">
+      <form onsubmit="submitServerUpload(event)" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="modal-header">
+          <div class="modal-title" id="serverUploadTitle">上传文件到客机</div>
+          <div class="action-row">
+            <button type="button" class="btn btn-sm" onclick="closeModal('serverUploadModal')">取消</button>
+            <button type="submit" class="btn btn-sm btn-primary" id="serverUploadSubmitBtn">开始上传</button>
+            <button type="button" class="modal-close" onclick="closeModal('serverUploadModal')" title="关闭">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="serverUploadId" />
+          <div class="form-group">
+            <label for="serverUploadDir">目标目录</label>
+            <input type="text" id="serverUploadDir" class="mono" placeholder="~/clusterpilot_tasks" />
+          </div>
+          <div class="form-group" style="margin-top:12px;">
+            <label for="serverUploadFiles">选择文件</label>
+            <input type="file" id="serverUploadFiles" multiple onchange="updateServerUploadSelection()" />
+            <div id="serverUploadSelectionInfo" style="margin-top:6px;font-size:12px;color:var(--text-muted);min-height:18px;"></div>
+          </div>
+          <div id="serverUploadStatus" style="margin-top:10px;font-size:12px;min-height:20px;color:var(--text-muted);"></div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Modal: Edit MCP Key -->
   <div class="modal-backdrop" id="editMcpKeyModal">
     <div class="modal" style="max-width:480px;">
@@ -1329,6 +1358,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261218c"></script>
+  <script src="static/app.js?v=20261218d"></script>
 </body>
 </html>
