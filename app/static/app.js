@@ -4889,7 +4889,7 @@ function openTaskModal(taskId = null) {
     populateServerSelect(t.server_id);
     if (document.getElementById("taskColabAccountId")) {
       populateTaskColabAccounts(t.colab_account_id || "");
-      document.getElementById("taskColabAccel").value = t.colab_accelerator || "T4";
+      populateTaskColabAccelerators(t.colab_accelerator || "AUTO");
       document.getElementById("taskColabHighMem").checked = !!t.colab_high_mem;
       document.getElementById("taskColabAutoStop").value = t.colab_auto_stop_minutes ?? 2;
     }
@@ -5388,6 +5388,60 @@ async function loadColabAccounts() {
   renderColabModalContent();
 }
 
+const COLAB_ACCEL_LABELS = {
+  B200: "NVIDIA B200",
+  H200: "NVIDIA H200",
+  H100: "NVIDIA H100 (80GB)",
+  A100: "NVIDIA A100 (40GB)",
+  L40S: "NVIDIA L40S (48GB)",
+  L4: "NVIDIA L4 (24GB)",
+  G4: "NVIDIA G4",
+  T4: "NVIDIA T4 (16GB)",
+  V6E1: "Google TPU v6e-1",
+  V5E1: "Google TPU v5e-1",
+  V28: "Google TPU v2-8",
+};
+
+function populateTaskColabAccelerators(selectedAccel = null) {
+  const sel = document.getElementById("taskColabAccel");
+  if (!sel) return;
+  const currentVal = selectedAccel !== null ? String(selectedAccel) : (sel.value || "AUTO");
+  const accSel = document.getElementById("taskColabAccountId");
+  const chosenAccId = accSel ? accSel.value : "";
+  const accounts = filterResourcesByScopes(state.colabAccounts || [], state.serversScopes || [], "colab");
+  const targetAccounts = chosenAccId
+    ? accounts.filter((a) => String(a.id) === String(chosenAccId))
+    : accounts;
+
+  const gpuSet = [];
+  const tpuSet = [];
+  for (const a of targetAccounts) {
+    for (const g of (a.eligible_gpus || [])) {
+      const code = String(g || "").toUpperCase().trim();
+      if (code && !gpuSet.includes(code)) gpuSet.push(code);
+    }
+    for (const t of (a.eligible_tpus || [])) {
+      const code = String(t || "").toUpperCase().trim();
+      if (code && !tpuSet.includes(code)) tpuSet.push(code);
+    }
+  }
+  const gpus = gpuSet.length ? gpuSet : ["H100", "A100", "L4", "G4", "T4"];
+  const tpus = tpuSet.length ? tpuSet : ["V6E1", "V5E1"];
+
+  const opts = [
+    `<option value="AUTO">自动择优降级 (${esc(gpus.join(" → "))})</option>`,
+    ...gpus.map((g) => `<option value="${esc(g)}">${esc(COLAB_ACCEL_LABELS[g] || `NVIDIA ${g}`)}</option>`),
+    ...tpus.map((t) => `<option value="${esc(t)}">${esc(COLAB_ACCEL_LABELS[t] || `Google TPU ${t}`)}</option>`),
+    `<option value="NONE">纯 CPU 实例</option>`,
+  ];
+  const known = new Set(["AUTO", "NONE", ...gpus, ...tpus]);
+  if (currentVal && !known.has(currentVal)) {
+    opts.splice(1, 0, `<option value="${esc(currentVal)}">${esc(COLAB_ACCEL_LABELS[currentVal] || currentVal)}</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  sel.value = currentVal || "AUTO";
+}
+
 function populateTaskColabAccounts(selectedId = "") {
   const sel = document.getElementById("taskColabAccountId");
   if (!sel) return;
@@ -5398,6 +5452,7 @@ function populateTaskColabAccounts(selectedId = "") {
     accounts
       .map((a) => `<option value="${a.id}" ${String(selectedId) === String(a.id) ? "selected" : ""}>${esc(a.email)} (剩 ${Number(a.current_balance || 0).toFixed(1)} CU)</option>`)
       .join("");
+  populateTaskColabAccelerators();
 }
 
 function toggleColabAccountRow(accountId) {

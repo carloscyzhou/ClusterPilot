@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from app import __version__
-MCP_TOOLS_VERSION = "2.6.0"
+MCP_TOOLS_VERSION = "2.7.0"
 _NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
@@ -162,7 +162,7 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
                 "assign_mode": {"type": "string", "enum": ["auto", "manual", "colab"], "default": "auto", "description": "分配模式：auto(智能调度，优先客机、全不可用时自动降级 Colab)、manual(手动指定客机)、colab(按需申请 Google Colab 算力)"},
                 "server_id": {"type": "integer", "description": "manual 模式必填的目标服务器 ID"},
                 "colab_account_id": {"type": "integer", "description": "colab 模式可选，指定 Google 账号 ID（留空自动选择余额最高的账号）"},
-                "colab_accelerator": {"type": "string", "enum": ["AUTO", "H100", "A100", "L4", "G4", "T4", "V5E1", "V6E1", "NONE"], "default": "AUTO", "description": "colab 模式 GPU/TPU 规格，默认 AUTO 自动从最高性能显卡向下掉配 (H100->A100->L4->G4->T4)"},
+                "colab_accelerator": {"type": "string", "default": "AUTO", "description": "colab 模式 GPU/TPU 规格（支持动态发现的新卡型，可用 list_colab_accounts 查看当前账号同步到的可用显卡/TPU 列表），默认 AUTO 自动从最高性能显卡向下掉配"},
                 "colab_high_mem": {"type": "boolean", "default": False, "description": "colab 模式是否启用高内存机型 (--high-mem)"},
                 "colab_auto_stop_minutes": {"type": "integer", "default": 2, "description": "colab 模式任务完成后空闲自动停机释放的分钟数（默认 2 分钟，0=不自动停机）"},
                 "gpu_count": {"type": "integer", "default": 1},
@@ -996,14 +996,27 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         }
 
     if name == "list_colab_accounts":
+        from app.colab_manager import DEFAULT_GPU_TIERS, DEFAULT_TPU_TIERS, sort_gpu_tiers
         accounts = db.list_colab_accounts()
         if not is_admin and act_user:
             vis = db.get_visible_colab_account_ids_for_user(act_user)
             if vis is not None:
                 accounts = [a for a in accounts if int(a["id"]) in vis]
+        merged_gpus: List[str] = []
+        merged_tpus: List[str] = []
+        for a in accounts:
+            merged_gpus.extend(a.get("eligible_gpus") or [])
+            for t in (a.get("eligible_tpus") or []):
+                if t not in merged_tpus:
+                    merged_tpus.append(t)
+        avail_gpus = sort_gpu_tiers(merged_gpus) if merged_gpus else list(DEFAULT_GPU_TIERS)
+        avail_tpus = sorted(merged_tpus, reverse=True) if merged_tpus else list(DEFAULT_TPU_TIERS)
         return {
             "accounts": accounts,
             "total_balance_cu": round(sum(float(a.get("current_balance") or 0.0) for a in accounts), 2),
+            "available_gpus": avail_gpus,
+            "available_tpus": avail_tpus,
+            "available_accelerators": avail_gpus + avail_tpus + ["NONE"],
         }
 
     if name == "refresh_colab_accounts":
@@ -1023,9 +1036,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             try:
                 ccu = fetch_account_ccu(acc, persist_cb=_persist_cb)
                 updated = db.update_colab_account(int(acc["id"]), {
-                    "current_balance": ccu["current_balance"],
-                    "consumption_rate_hourly": ccu["consumption_rate_hourly"],
-                    "assignments_count": ccu["assignments_count"],
+                    **ccu,
                     "last_synced_at": _time.time(),
                     "last_error": "",
                 })
@@ -1162,10 +1173,9 @@ def handle_mcp_message(
                 _NOTIFIED_MCP_ACTORS.add(actor_key)
                 notice_text = (
                     f"[系统通知] ClusterPilot MCP 工具已更新至 v{MCP_TOOLS_VERSION}："
-                    "1) 为全部 26 个工具补充标准 MCP ToolAnnotations 权限分类（只读查询 / 编辑调度 / 高风险删停），便于 AI 客户端按风险自动分级授权；"
-                    "2) 统一全部工具错误返回格式为 JSON {ok: false, error: ...}，修复 proxy_id/server_id 外键报错、expiry_reminder_hours 单值解析及占用参数越界报错；"
-                    "3) 优化 Colab 新建实例首连超时重试，启动阶段失败时自动停机释放避免空扣 CU；"
-                    "请刷新 MCP 工具列表以加载最新定义与权限标注。"
+                    "1) Colab 显卡/TPU 列表现支持从 Google Colab user-info/ccu-info 动态同步并缓存，create_task 放宽 colab_accelerator 静态枚举限制（自动兼容 Google 新上线显卡）；"
+                    "2) 全部 26 个工具均带标准 MCP ToolAnnotations 权限分类（只读 / 编辑 / 高风险删停），统一 JSON 错误格式并优化 Colab 首连超时重试与失败自动释放；"
+                    "请刷新 MCP 工具列表以加载最新定义。"
                 )
                 if isinstance(data, dict):
                     data = {"_mcp_update_notice": notice_text, **data}

@@ -291,6 +291,8 @@ def init_db() -> None:
         _ensure_column(conn, "servers", "expiry_notified_hours_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "colab_accounts", "owner_user_id", "INTEGER")
         _ensure_column(conn, "colab_accounts", "owner_username", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "colab_accounts", "eligible_gpus_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "colab_accounts", "eligible_tpus_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "tasks", "colab_auto_stop_minutes", "INTEGER NOT NULL DEFAULT 15")
         _ensure_column(conn, "tasks", "queue_order", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "tasks", "consumed_cu", "REAL NOT NULL DEFAULT 0")
@@ -1049,6 +1051,13 @@ def _colab_account_row_to_dict(
         proxy_username = p.get("username") or ""
         if include_secrets and p.get("password_enc"):
             proxy_password = decrypt_secret(p["password_enc"])
+    keys = row.keys()
+    egpus = _loads(row["eligible_gpus_json"], []) if "eligible_gpus_json" in keys else []
+    etpus = _loads(row["eligible_tpus_json"], []) if "eligible_tpus_json" in keys else []
+    if not isinstance(egpus, list):
+        egpus = []
+    if not isinstance(etpus, list):
+        etpus = []
     data: Dict[str, Any] = {
         "id": row["id"],
         "email": row["email"],
@@ -1060,11 +1069,14 @@ def _colab_account_row_to_dict(
         "current_balance": float(row["current_balance"] or 0.0),
         "consumption_rate_hourly": float(row["consumption_rate_hourly"] or 0.0),
         "assignments_count": int(row["assignments_count"] or 0),
+        "eligible_gpus": egpus,
+        "eligible_tpus": etpus,
+        "eligible_accelerators": list(egpus) + list(etpus) + ["NONE"],
         "last_synced_at": row["last_synced_at"],
         "last_error": row["last_error"] or "",
         "token_expires_at": float(row["token_expires_at"] or 0.0),
-        "owner_user_id": row["owner_user_id"] if "owner_user_id" in row.keys() else None,
-        "owner_username": row["owner_username"] if "owner_username" in row.keys() else "",
+        "owner_user_id": row["owner_user_id"] if "owner_user_id" in keys else None,
+        "owner_username": row["owner_username"] if "owner_username" in keys else "",
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -1148,6 +1160,12 @@ def update_colab_account(account_id: int, updates: Dict[str, Any]) -> Optional[D
         if k in updates:
             fields.append(f"{k} = ?")
             values.append(updates[k])
+    if "eligible_gpus" in updates and isinstance(updates["eligible_gpus"], list) and updates["eligible_gpus"]:
+        fields.append("eligible_gpus_json = ?")
+        values.append(json.dumps(updates["eligible_gpus"]))
+    if "eligible_tpus" in updates and isinstance(updates["eligible_tpus"], list) and updates["eligible_tpus"]:
+        fields.append("eligible_tpus_json = ?")
+        values.append(json.dumps(updates["eligible_tpus"]))
     if "access_token" in updates and updates["access_token"]:
         fields.append("access_token_enc = ?")
         values.append(encrypt_secret(updates["access_token"]))

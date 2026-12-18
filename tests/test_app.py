@@ -740,11 +740,11 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     assert by_name["delete_task"]["annotations"]["destructiveHint"] is True
     assert by_name["stop_colab_server"]["annotations"]["destructiveHint"] is True
 
-    # 2. First call injects _mcp_update_notice with v2.6.0; second call does not
+    # 2. First call injects _mcp_update_notice with v2.7.0; second call does not
     d1, err1 = mcp_call("list_proxies", {}, req_id=101)
     assert not err1
     assert "_mcp_update_notice" in d1
-    assert "v2.6.0" in d1["_mcp_update_notice"]
+    assert "v2.7.0" in d1["_mcp_update_notice"]
     d2, err2 = mcp_call("list_proxies", {}, req_id=102)
     assert not err2
     assert "_mcp_update_notice" not in d2
@@ -794,3 +794,28 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
         d_nf, _ = mcp_call(tool_name, tool_args, req_id=109)
         assert d_nf["ok"] is False
         assert "99999" in d_nf["error"]
+
+    # 7. Dynamic Colab accelerator parsing, caching & relaxed MCP schema
+    from app.colab_manager import parse_eligible_accelerators
+    from app import database as db
+
+    gpus, tpus = parse_eligible_accelerators({
+        "eligibleGpus": ["T4", "B200", "L4"],
+        "eligibleAccelerators": [
+            {"variant": "VARIANT_GPU", "models": ["H100", "B200"]},
+            {"variant": "VARIANT_TPU", "models": ["V5E1", "V7E1"]},
+        ],
+    })
+    assert gpus[0] == "B200"
+    assert "H100" in gpus and "L4" in gpus and "T4" in gpus
+    assert tpus == ["V7E1", "V5E1"]
+
+    # create_task colab_accelerator schema no longer has rigid enum
+    assert "enum" not in by_name["create_task"]["inputSchema"]["properties"]["colab_accelerator"]
+
+    acc = db.upsert_colab_account({"email": "colab-dyn@example.com", "display_name": "Dyn"})
+    db.update_colab_account(acc["id"], {"eligible_gpus": gpus, "eligible_tpus": tpus, "current_balance": 120.0})
+    d_colab, _ = mcp_call("list_colab_accounts", {}, req_id=110)
+    assert d_colab["available_gpus"][0] == "B200"
+    assert "V7E1" in d_colab["available_tpus"]
+    assert d_colab["accounts"][0]["eligible_gpus"][0] == "B200"

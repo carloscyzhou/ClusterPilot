@@ -51,10 +51,105 @@ COLAB_OAUTH_SCOPES = [
 ]
 
 COLAB_DOMAIN = "https://colab.research.google.com"
+COLAB_USER_INFO_URL = "https://colab.pa.googleapis.com/v1/user-info"
 TUN_PREFIX = "/tun/m"
 HIGH_MEM_ACCELERATORS = {"NONE", "T4", "A100"}
-TPU_ACCELERATORS = {"V5E1", "V6E1"}
+TPU_ACCELERATORS = {"V28", "V5E1", "V6E1"}
 VALID_ACCELERATORS = ("NONE", "T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1")
+DEFAULT_GPU_TIERS = ("H100", "A100", "L4", "G4", "T4")
+DEFAULT_TPU_TIERS = ("V6E1", "V5E1")
+_GPU_PRIORITY_RANK: Dict[str, int] = {
+    "B200": 110,
+    "H200": 100,
+    "H100": 90,
+    "A100": 80,
+    "L40S": 72,
+    "L40": 70,
+    "L4": 60,
+    "G4": 50,
+    "V100": 40,
+    "T4": 30,
+    "P100": 20,
+    "K80": 10,
+}
+_ACCEL_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,31}$")
+
+
+def is_tpu_accelerator(code: str, eligible_tpus: Optional[List[str]] = None) -> bool:
+    acc = (code or "").upper().strip()
+    if not acc:
+        return False
+    if acc in TPU_ACCELERATORS:
+        return True
+    if eligible_tpus and acc in {str(x).upper().strip() for x in eligible_tpus}:
+        return True
+    return bool(re.fullmatch(r"V[0-9][A-Z0-9-]*", acc))
+
+
+def sort_gpu_tiers(gpus: List[str]) -> List[str]:
+    seen = set()
+    cleaned: List[str] = []
+    for g in gpus:
+        code = str(g or "").upper().strip()
+        if not code or code == "NONE" or not _ACCEL_CODE_RE.match(code):
+            continue
+        if code not in seen:
+            seen.add(code)
+            cleaned.append(code)
+    # Unknown brand-new GPUs (e.g. future Google releases) default to rank 85 so AUTO tries them early
+    cleaned.sort(key=lambda c: (-_GPU_PRIORITY_RANK.get(c, 85), c))
+    return cleaned
+
+
+def parse_eligible_accelerators(payload: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    """Extract (eligible_gpus, eligible_tpus) from Colab /tun/m/ccu-info or /v1/user-info payloads."""
+    gpus: List[str] = []
+    tpus: List[str] = []
+    if not isinstance(payload, dict):
+        return gpus, tpus
+
+    raw_gpus = payload.get("eligibleGpus") or payload.get("eligible_gpus")
+    if isinstance(raw_gpus, list):
+        for item in raw_gpus:
+            if isinstance(item, str) and item.strip():
+                gpus.append(item.upper().strip())
+
+    raw_tpus = payload.get("eligibleTpus") or payload.get("eligible_tpus")
+    if isinstance(raw_tpus, list):
+        for item in raw_tpus:
+            if isinstance(item, str) and item.strip():
+                tpus.append(item.upper().strip())
+
+    raw_accels = payload.get("eligibleAccelerators") or payload.get("eligible_accelerators")
+    if isinstance(raw_accels, list):
+        for entry in raw_accels:
+            if not isinstance(entry, dict):
+                continue
+            variant = str(entry.get("variant") or "").upper()
+            models = entry.get("models") or []
+            if not isinstance(models, list):
+                continue
+            for m in models:
+                code = str(m or "").upper().strip()
+                if not code or code == "NONE" or not _ACCEL_CODE_RE.match(code):
+                    continue
+                if "TPU" in variant or is_tpu_accelerator(code):
+                    if code not in tpus:
+                        tpus.append(code)
+                else:
+                    if code not in gpus:
+                        gpus.append(code)
+
+    sorted_gpus = sort_gpu_tiers(gpus)
+    seen_tpu = set()
+    sorted_tpus: List[str] = []
+    for t in tpus:
+        code = str(t or "").upper().strip()
+        if code and code != "NONE" and _ACCEL_CODE_RE.match(code) and code not in seen_tpu:
+            seen_tpu.add(code)
+            sorted_tpus.append(code)
+    sorted_tpus.sort(reverse=True)
+    return sorted_gpus, sorted_tpus
 
 
 def _build_httpx_proxy(proxy_url: str = "", proxy_username: str = "", proxy_password: str = "") -> Optional[str]:
@@ -328,14 +423,60 @@ def _colab_request(
             return {"raw": body}
 
 
+def fetch_account_user_info(account: Dict[str, Any], persist_cb=None) -> Dict[str, Any]:
+    """Best-effort query GET https://colab.pa.googleapis.com/v1/user-info for eligibleAccelerators."""
+    token = ensure_valid_access_token(account, persist_cb=persist_cb)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "X-Colab-Client-Agent": "colab-cli",
+    }
+    with _http_client(
+        account.get("proxy_url") or "",
+        account.get("proxy_username") or "",
+        account.get("proxy_password") or "",
+        timeout=12.0,
+    ) as client:
+        resp = client.get(COLAB_USER_INFO_URL, headers=headers)
+        if resp.status_code >= 400:
+            return {}
+        body = _strip_xssi(resp.text).strip()
+        if not body:
+            return {}
+        try:
+            obj = json.loads(body)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+
 def fetch_account_ccu(account: Dict[str, Any], persist_cb=None) -> Dict[str, Any]:
-    """Query GET /tun/m/ccu-info for Compute Units balance, hourly rate, and active runtimes."""
+    """Query GET /tun/m/ccu-info (+ best-effort /v1/user-info) for Compute Units and eligible accelerators."""
     data = _colab_request(account, f"{TUN_PREFIX}/ccu-info", method="GET", timeout=20.0, persist_cb=persist_cb)
-    return {
+    gpus, tpus = parse_eligible_accelerators(data)
+    if not gpus or not tpus:
+        try:
+            uinfo = fetch_account_user_info(account, persist_cb=persist_cb)
+            u_gpus, u_tpus = parse_eligible_accelerators(uinfo)
+            if u_gpus:
+                gpus = sort_gpu_tiers(gpus + u_gpus)
+            if u_tpus:
+                for t in u_tpus:
+                    if t not in tpus:
+                        tpus.append(t)
+                tpus.sort(reverse=True)
+        except Exception:
+            pass
+    result: Dict[str, Any] = {
         "current_balance": float(data.get("currentBalance") or 0.0),
         "consumption_rate_hourly": float(data.get("consumptionRateHourly") or 0.0),
         "assignments_count": int(data.get("assignmentsCount") or 0),
     }
+    if gpus:
+        result["eligible_gpus"] = gpus
+    if tpus:
+        result["eligible_tpus"] = tpus
+    return result
 
 
 def list_account_assignments(account: Dict[str, Any], persist_cb=None) -> List[Dict[str, Any]]:
@@ -352,18 +493,20 @@ def assign_colab_runtime(
 ) -> Dict[str, Any]:
     """Allocate a new Colab runtime and return endpoint + proxy info."""
     acc = (accelerator or "T4").upper().strip()
-    if acc not in VALID_ACCELERATORS:
-        raise ValueError(f"不支持的 Colab 加速器类型: {acc}")
+    if not _ACCEL_CODE_RE.match(acc):
+        raise ValueError(f"无效的 Colab 加速器类型: {acc}")
+    is_tpu = is_tpu_accelerator(acc, account.get("eligible_tpus"))
     params: Dict[str, str] = {"nbh": _uuid_to_nbh()}
     if acc == "NONE":
         params["variant"] = "DEFAULT"
-    elif acc in TPU_ACCELERATORS:
+    elif is_tpu:
         params["variant"] = "TPU"
         params["accelerator"] = acc
     else:
         params["variant"] = "GPU"
         params["accelerator"] = acc
-    if high_mem and acc in HIGH_MEM_ACCELERATORS:
+    allow_hm = acc in HIGH_MEM_ACCELERATORS or (not is_tpu and acc not in VALID_ACCELERATORS)
+    if high_mem and allow_hm:
         params["shape"] = "hm"
 
     try:
@@ -401,7 +544,7 @@ def assign_colab_runtime(
         "proxy_token": proxy_token,
         "proxy_token_expires_at": time.time() + max(60, exp_in - 60),
         "accelerator": acc,
-        "high_mem": bool(high_mem and acc in HIGH_MEM_ACCELERATORS),
+        "high_mem": bool(high_mem and allow_hm),
     }
 
 

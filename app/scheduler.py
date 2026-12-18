@@ -673,16 +673,51 @@ def _sync_task_actual_colab_accel(task: Dict[str, Any], actual_spec: str, reques
 
 def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
     """Reuse an idle matching Colab server or provision a fresh one (highest GPU tier first with auto-downgrade)."""
+    from app.colab_manager import assign_colab_runtime, is_tpu_accelerator, sort_gpu_tiers
+
     raw_spec = (task.get("colab_accelerator") or "AUTO").upper().strip()
-    if raw_spec in ("", "AUTO"):
-        candidate_specs = list(COLAB_GPU_TIERS)
-    elif raw_spec in COLAB_GPU_TIERS:
-        candidate_specs = COLAB_GPU_TIERS[COLAB_GPU_TIERS.index(raw_spec):]
-    else:
-        candidate_specs = [raw_spec]
     high_mem = bool(task.get("colab_high_mem"))
     req_acc_id = task.get("colab_account_id")
     auto_stop = int(task.get("colab_auto_stop_minutes", 2))
+
+    # Pick candidate Google Colab account first so we can use its dynamically synced eligible_gpus
+    accounts = db.list_colab_accounts(include_secrets=True)
+    creator_uid = task.get("created_by_user_id")
+    if creator_uid:
+        creator_u = db.get_user(int(creator_uid))
+        if creator_u and creator_u.get("role") != "admin":
+            vis_cids = db.get_visible_colab_account_ids_for_user(creator_u)
+            if vis_cids is not None:
+                accounts = [a for a in accounts if int(a["id"]) in vis_cids]
+
+    acc: Optional[Dict[str, Any]] = None
+    if req_acc_id:
+        acc = db.get_colab_account(int(req_acc_id), include_secrets=True)
+    elif accounts:
+        accounts.sort(key=lambda a: (float(a.get("current_balance") or 0), -int(a.get("assignments_count") or 0)), reverse=True)
+        acc = accounts[0]
+
+    # Build dynamic GPU tier list from synced account eligible_gpus (fallback to COLAB_GPU_TIERS)
+    synced_gpus: List[str] = []
+    if acc and acc.get("eligible_gpus"):
+        synced_gpus = sort_gpu_tiers(list(acc["eligible_gpus"]))
+    elif accounts:
+        merged_gpus: List[str] = []
+        for a in accounts:
+            merged_gpus.extend(a.get("eligible_gpus") or [])
+        if merged_gpus:
+            synced_gpus = sort_gpu_tiers(merged_gpus)
+    gpu_tiers = synced_gpus or list(COLAB_GPU_TIERS)
+
+    if raw_spec in ("", "AUTO"):
+        candidate_specs = list(gpu_tiers)
+    elif raw_spec in gpu_tiers:
+        candidate_specs = gpu_tiers[gpu_tiers.index(raw_spec):]
+    elif raw_spec != "NONE" and not is_tpu_accelerator(raw_spec, acc.get("eligible_tpus") if acc else None):
+        # Brand-new GPU model requested explicitly: try it first, then downgrade through known tiers
+        candidate_specs = [raw_spec] + [g for g in gpu_tiers if g != raw_spec]
+    else:
+        candidate_specs = [raw_spec]
 
     # 1. Reuse an existing online idle Colab server matching highest available candidate spec
     existing_servers = db.list_servers(include_password=True)
@@ -700,26 +735,12 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
                 _sync_task_actual_colab_accel(task, spec, raw_spec)
                 return s, ""
 
-    # 2. Pick Google Colab account (explicit or highest remaining Compute Units among creator's visible accounts)
-    accounts = db.list_colab_accounts(include_secrets=True)
-    creator_uid = task.get("created_by_user_id")
-    if creator_uid:
-        creator_u = db.get_user(int(creator_uid))
-        if creator_u and creator_u.get("role") != "admin":
-            vis_cids = db.get_visible_colab_account_ids_for_user(creator_u)
-            if vis_cids is not None:
-                accounts = [a for a in accounts if int(a["id"]) in vis_cids]
-    if not accounts:
+    # 2. Validate selected Google Colab account before provisioning a new VM
+    if not accounts and not req_acc_id:
         return None, "不可满足：当前账号权限下无可用的 Google Colab 账号，请在「算力管理」绑定或联系管理员分配资源组"
-    if req_acc_id:
-        acc = db.get_colab_account(int(req_acc_id), include_secrets=True)
-        if not acc:
-            return None, f"不可满足：指定的 Google 账号 ID {req_acc_id} 不存在"
-    else:
-        accounts.sort(key=lambda a: (float(a.get("current_balance") or 0), -int(a.get("assignments_count") or 0)), reverse=True)
-        acc = accounts[0]
+    if not acc:
+        return None, f"不可满足：指定的 Google 账号 ID {req_acc_id} 不存在"
 
-    from app.colab_manager import assign_colab_runtime
     from app.models import OccupancyConfig
     from app.ssh_manager import generate_ed25519_keypair
 
@@ -838,7 +859,9 @@ def dispatch_queued_tasks() -> int:
                 if err_msg and task.get("error_message") != err_msg:
                     db.update_task(int(task["id"]), {"error_message": err_msg})
                 continue
-            gpu_ids = [0] if (task.get("colab_accelerator") or "T4").upper() not in ("NONE", "V5E1", "V6E1") and int(task.get("gpu_count", 1)) > 0 else []
+            from app.colab_manager import is_tpu_accelerator
+            acc_spec = (task.get("colab_accelerator") or "T4").upper()
+            gpu_ids = [0] if acc_spec != "NONE" and not is_tpu_accelerator(acc_spec) and int(task.get("gpu_count", 1)) > 0 else []
             ok, _ = launch_task(task, colab_srv, gpu_ids)
             if ok:
                 dispatched += 1

@@ -1737,9 +1737,7 @@ async def bind_colab_account_api(
         try:
             ccu = await asyncio.to_thread(fetch_account_ccu, full_acc, _persist_colab_token_cb)
             acc = db.update_colab_account(int(acc["id"]), {
-                "current_balance": ccu["current_balance"],
-                "consumption_rate_hourly": ccu["consumption_rate_hourly"],
-                "assignments_count": ccu["assignments_count"],
+                **ccu,
                 "last_synced_at": time.time(),
                 "last_error": "",
             }) or acc
@@ -1763,9 +1761,7 @@ async def refresh_colab_account_api(
     try:
         ccu = await asyncio.to_thread(fetch_account_ccu, acc, _persist_colab_token_cb)
         updated = db.update_colab_account(account_id, {
-            "current_balance": ccu["current_balance"],
-            "consumption_rate_hourly": ccu["consumption_rate_hourly"],
-            "assignments_count": ccu["assignments_count"],
+            **ccu,
             "last_synced_at": time.time(),
             "last_error": "",
         })
