@@ -819,3 +819,114 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     assert d_colab["available_gpus"][0] == "B200"
     assert "V7E1" in d_colab["available_tpus"]
     assert d_colab["accounts"][0]["eligible_gpus"][0] == "B200"
+
+
+def test_colab_idle_auto_stop_and_orphan_release(client, monkeypatch):
+    """Regression test:
+    1) Colab server with idle_since=None (cleared by launch_task) must persist idle_since on first idle poll
+       and auto-stop/delete once colab_auto_stop_minutes elapses.
+    2) Offline Colab server (collect_metrics exception) still enforces idle auto-stop.
+    3) Deleting a queued Colab task mid-provisioning immediately releases the freshly provisioned server.
+    """
+    from app import database as db
+    from app import scheduler
+    from app import colab_manager
+
+    unassigned = []
+    monkeypatch.setattr(colab_manager, "unassign_colab_runtime", lambda acc, ep, persist_cb=None: unassigned.append(ep))
+    monkeypatch.setattr(scheduler, "_sync_colab_account_ccu", lambda acc: None)
+    monkeypatch.setattr(scheduler.ssh_manager, "close_server", lambda sid: None)
+
+    acc = db.upsert_colab_account({"email": "colab-autostop@example.com", "display_name": "AutoStop"})
+    db.update_colab_account(acc["id"], {"current_balance": 100.0})
+
+    # 1. Idle Colab server with idle_since=None
+    srv = db.create_server({
+        "name": "colab-t4-idle-test",
+        "host": "colab-runtime",
+        "port": 22,
+        "username": "root",
+        "auth_type": "key",
+        "provider": "colab",
+        "colab_account_id": acc["id"],
+        "colab_endpoint": "ep-idle-01",
+        "colab_accelerator": "T4",
+        "colab_auto_stop_minutes": 1,
+    })
+    sid = srv["id"]
+    db.update_server(sid, {"idle_since": None})
+
+    t0 = 1_800_000_000.0
+    # First idle check: persists idle_since=t0, does not stop yet
+    assert scheduler._reconcile_colab_auto_stop(db.get_server(sid, include_password=True), t0) is False
+    fresh = db.get_server(sid, include_password=True)
+    assert fresh is not None
+    assert fresh["idle_since"] == t0
+    assert unassigned == []
+
+    # 30s later: still below 1 minute
+    assert scheduler._reconcile_colab_auto_stop(fresh, t0 + 30.0) is False
+    assert db.get_server(sid) is not None
+
+    # 65s later: exceeds 1 minute -> unassigns and deletes server
+    assert scheduler._reconcile_colab_auto_stop(fresh, t0 + 65.0) is True
+    assert unassigned == ["ep-idle-01"]
+    assert db.get_server(sid) is None
+
+    # 2. Offline Colab server (collect_metrics raises) still auto-stops once idle_since exceeded
+    srv2 = db.create_server({
+        "name": "colab-t4-offline-test",
+        "host": "colab-runtime",
+        "port": 22,
+        "username": "root",
+        "auth_type": "key",
+        "provider": "colab",
+        "colab_account_id": acc["id"],
+        "colab_endpoint": "ep-offline-02",
+        "colab_accelerator": "T4",
+        "colab_auto_stop_minutes": 1,
+    })
+    sid2 = srv2["id"]
+    db.update_server(sid2, {"idle_since": time.time() - 120.0})
+    monkeypatch.setattr(scheduler.ssh_manager, "probe_system_metrics", lambda s: (_ for _ in ()).throw(RuntimeError("tunnel dropped")))
+    scheduler.poll_server(db.get_server(sid2, include_password=True))
+    assert "ep-offline-02" in unassigned
+    assert db.get_server(sid2) is None
+
+    # 3. Provisioning race: task deleted while _provision_or_reuse_colab_server is running -> orphan auto-released
+    task = db.create_task({
+        "name": "colab-race-task",
+        "command": "echo hi",
+        "assign_mode": "colab",
+        "colab_account_id": acc["id"],
+        "colab_accelerator": "T4",
+        "colab_auto_stop_minutes": 1,
+        "status": "queued",
+    })
+    tid = task["id"]
+
+    def _fake_provision(t):
+        # Simulate user deleting task while Colab provisioning was in flight
+        db.delete_task(int(t["id"]))
+        s = db.create_server({
+            "name": "colab-t4-race-orphan",
+            "host": "colab-runtime",
+            "port": 22,
+            "username": "root",
+            "auth_type": "key",
+            "provider": "colab",
+            "colab_account_id": acc["id"],
+            "colab_endpoint": "ep-race-03",
+            "colab_accelerator": "T4",
+            "colab_auto_stop_minutes": 1,
+        })
+        full = db.get_server(s["id"], include_password=True)
+        full["_freshly_provisioned"] = True
+        return full, ""
+
+    monkeypatch.setattr(scheduler, "_provision_or_reuse_colab_server", _fake_provision)
+    dispatched = scheduler.dispatch_queued_tasks()
+    assert dispatched == 0
+    assert "ep-race-03" in unassigned
+    assert all(s["name"] != "colab-t4-race-orphan" for s in db.list_servers())
+

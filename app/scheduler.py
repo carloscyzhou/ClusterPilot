@@ -425,6 +425,9 @@ def select_server_for_task(
 def launch_task(task: Dict[str, Any], server: Dict[str, Any], gpu_ids: List[int]) -> Tuple[bool, str]:
     """Upload task files (if any), stop idle occupier, and launch the task on the worker."""
     tid = int(task["id"])
+    latest_task = db.get_task(tid)
+    if not latest_task:
+        return False, "任务已删除"
     sid = int(server["id"])
     allocated_str = ",".join(str(i) for i in gpu_ids)
 
@@ -822,6 +825,50 @@ def _release_unused_colab_server(server: Dict[str, Any]) -> None:
     logger.info("Auto-released freshly provisioned Colab server %s after launch failure", server.get("name"))
 
 
+def _reconcile_colab_auto_stop(server: Dict[str, Any], now: float) -> bool:
+    """Auto-stop & clean up an idle Colab server once idle for colab_auto_stop_minutes.
+
+    Returns True if the server was stopped and deleted.
+    """
+    if not server or str(server.get("provider") or "ssh").lower() != "colab":
+        return False
+    sid = int(server["id"])
+    auto_stop_min = int(server.get("colab_auto_stop_minutes") or 0)
+    active_cnt = len(db.list_active_tasks_on_server(sid))
+    if active_cnt > 0:
+        db.update_server(sid, {"idle_since": now})
+        return False
+    if auto_stop_min <= 0:
+        return False
+    raw_idle = server.get("idle_since")
+    if raw_idle is None:
+        # Persist idle start timestamp immediately so subsequent polls accumulate idle time
+        # (launch_task clears idle_since=None; without persisting here, short or deleted tasks
+        # would leave idle_since=None forever and never trigger auto-stop).
+        db.update_server(sid, {"idle_since": now})
+        return False
+    idle_since = float(raw_idle)
+    if (now - idle_since) < auto_stop_min * 60:
+        return False
+    ep = (server.get("colab_endpoint") or "").strip()
+    acc_id = server.get("colab_account_id")
+    if ep and acc_id:
+        acc = db.get_colab_account(int(acc_id), include_secrets=True)
+        if acc:
+            from app.colab_manager import unassign_colab_runtime
+            def _persist_acc(aid: int, tok: str, exp: float):
+                db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+            try:
+                unassign_colab_runtime(acc, ep, persist_cb=_persist_acc)
+                _sync_colab_account_ccu(acc)
+            except Exception as exc:
+                logger.warning("Failed to unassign idle Colab server %s: %s", server.get("name"), exc)
+    ssh_manager.close_server(sid)
+    db.delete_server(sid)
+    logger.info("Auto-stopped and cleaned up idle Colab server %s after %sm", server.get("name"), auto_stop_min)
+    return True
+
+
 def dispatch_queued_tasks() -> int:
     """
     Schedule and launch queued tasks with:
@@ -859,10 +906,15 @@ def dispatch_queued_tasks() -> int:
                 if err_msg and task.get("error_message") != err_msg:
                     db.update_task(int(task["id"]), {"error_message": err_msg})
                 continue
+            latest_task = db.get_task(int(task["id"]))
+            if not latest_task or latest_task.get("status") != "queued":
+                if colab_srv.get("_freshly_provisioned"):
+                    _release_unused_colab_server(colab_srv)
+                continue
             from app.colab_manager import is_tpu_accelerator
-            acc_spec = (task.get("colab_accelerator") or "T4").upper()
-            gpu_ids = [0] if acc_spec != "NONE" and not is_tpu_accelerator(acc_spec) and int(task.get("gpu_count", 1)) > 0 else []
-            ok, _ = launch_task(task, colab_srv, gpu_ids)
+            acc_spec = (latest_task.get("colab_accelerator") or "T4").upper()
+            gpu_ids = [0] if acc_spec != "NONE" and not is_tpu_accelerator(acc_spec) and int(latest_task.get("gpu_count", 1)) > 0 else []
+            ok, _ = launch_task(latest_task, colab_srv, gpu_ids)
             if ok:
                 dispatched += 1
             elif colab_srv.get("_freshly_provisioned"):
@@ -896,8 +948,13 @@ def dispatch_queued_tasks() -> int:
                 if not has_usable_ssh and any(float(a.get("current_balance") or 0) > 0 for a in db.list_colab_accounts()):
                     colab_srv, err_msg = _provision_or_reuse_colab_server(task)
                     if colab_srv:
-                        gpu_ids = [0] if int(task.get("gpu_count", 1)) > 0 else []
-                        ok, _ = launch_task(task, colab_srv, gpu_ids)
+                        latest_task = db.get_task(int(task["id"]))
+                        if not latest_task or latest_task.get("status") != "queued":
+                            if colab_srv.get("_freshly_provisioned"):
+                                _release_unused_colab_server(colab_srv)
+                            continue
+                        gpu_ids = [0] if int(latest_task.get("gpu_count", 1)) > 0 else []
+                        ok, _ = launch_task(latest_task, colab_srv, gpu_ids)
                         if ok:
                             dispatched += 1
                         elif colab_srv.get("_freshly_provisioned"):
@@ -1195,27 +1252,8 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
             # Reconcile idle occupancy program (never run occupancy on Colab to avoid burning Compute Units)
             if fresh_server:
                 if str(fresh_server.get("provider") or "ssh").lower() == "colab":
-                    auto_stop_min = int(fresh_server.get("colab_auto_stop_minutes") or 0)
-                    active_cnt = len(db.list_active_tasks_on_server(sid))
-                    if active_cnt > 0:
-                        db.update_server(sid, {"idle_since": now})
-                    elif auto_stop_min > 0:
-                        idle_since = float(fresh_server.get("idle_since") or now)
-                        if (now - idle_since) >= auto_stop_min * 60:
-                            ep = (fresh_server.get("colab_endpoint") or "").strip()
-                            acc_id = fresh_server.get("colab_account_id")
-                            if ep and acc_id:
-                                acc = db.get_colab_account(int(acc_id), include_secrets=True)
-                                if acc:
-                                    from app.colab_manager import unassign_colab_runtime
-                                    def _persist_acc(aid: int, tok: str, exp: float):
-                                        db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
-                                    unassign_colab_runtime(acc, ep, persist_cb=_persist_acc)
-                                    _sync_colab_account_ccu(acc)
-                                    ssh_manager.close_server(sid)
-                                    db.delete_server(sid)
-                                    logger.info("Auto-stopped and cleaned up idle Colab server %s after %sm", fresh_server.get("name"), auto_stop_min)
-                                    return fresh_server
+                    if _reconcile_colab_auto_stop(fresh_server, now):
+                        return fresh_server
                 else:
                     reconcile_server_occupancy(fresh_server)
         except Exception as sub_exc:
@@ -1230,6 +1268,14 @@ def poll_server(server: Dict[str, Any]) -> Dict[str, Any]:
                 "last_error": str(exc),
             },
         )
+        # Even if a Colab server's SSH tunnel dropped, still enforce idle auto-stop so it doesn't burn CU
+        if str(server.get("provider") or "ssh").lower() == "colab":
+            try:
+                fresh_offline = db.get_server(sid, include_password=True) or server
+                if _reconcile_colab_auto_stop(fresh_offline, time.time()):
+                    return fresh_offline
+            except Exception as sub_exc:
+                logger.warning("Offline Colab auto-stop error on server %s: %s", server.get("name"), sub_exc)
         return db.get_server(sid) or server
 
 
