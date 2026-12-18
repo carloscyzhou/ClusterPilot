@@ -19,6 +19,12 @@ const state = {
   mcpInfo: null,
   mcpKeys: [],
   lastCreatedMcpKey: "",
+  llmProviders: [],
+  llmKeys: [],
+  llmRelayInfo: null,
+  llmProviderFilter: "all",
+  llmUsageKeyId: null,
+  llmUsageTab: "env",
   auditLogs: [],
   auditOffset: 0,
   auditHasMore: true,
@@ -1543,6 +1549,7 @@ const VIEW_TITLES = {
   groups: "资源组",
   tasks: "训练任务",
   occupancy: "空闲占用",
+  llm: "大模型接入",
   mcp: "MCP 与密钥",
   audit: "操作日志",
   users: "用户管理",
@@ -1567,7 +1574,7 @@ function switchView(view) {
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   document.querySelectorAll(".mb-nav-btn").forEach((b) => {
     if (b.dataset.more) {
-      b.classList.toggle("active", ["mcp", "audit", "users"].includes(view));
+      b.classList.toggle("active", ["llm", "mcp", "audit", "users"].includes(view));
     } else {
       b.classList.toggle("active", b.dataset.view === view);
     }
@@ -1582,6 +1589,8 @@ function switchView(view) {
     loadColabAccounts();
   } else if (view === "groups") {
     loadResourceGroups();
+  } else if (view === "llm") {
+    loadLlmView();
   } else if (view === "mcp") {
     loadMcpInfo();
     loadMcpKeys();
@@ -4195,15 +4204,23 @@ async function loadProxies() {
 }
 
 function populateProxySelect(selectedId = undefined) {
-  const sel = document.getElementById("srvProxyId");
-  if (!sel) return;
-  const curVal = selectedId !== undefined ? (selectedId ? String(selectedId) : "") : sel.value;
   const proxies = state.proxies || [];
-  sel.innerHTML =
-    `<option value="">直连（不使用代理）</option>` +
+  const buildOpts = (curVal) =>
+    `<option value="">直连</option>` +
     proxies
       .map((p) => `<option value="${p.id}" ${curVal === String(p.id) ? "selected" : ""}>${esc(p.name)} (${esc(p.url)})</option>`)
       .join("");
+
+  const srvSel = document.getElementById("srvProxyId");
+  if (srvSel) {
+    const curVal = selectedId !== undefined ? (selectedId ? String(selectedId) : "") : srvSel.value;
+    srvSel.innerHTML = buildOpts(curVal);
+  }
+  const llmSel = document.getElementById("llmProxyId");
+  if (llmSel) {
+    const curVal = llmSel.value;
+    llmSel.innerHTML = buildOpts(curVal);
+  }
 }
 
 function renderProxiesTable() {
@@ -5962,6 +5979,523 @@ async function submitColabEditForm(e) {
     await loadResourceGroups();
   } catch (err) {
     toast(`保存失败: ${err.message}`, "error");
+  }
+}
+
+/* ---------------- LLM Provider Keys & Relay Gateway ---------------- */
+
+function _llmProviderLabel(providerId) {
+  const p = (state.llmProviders || []).find((x) => x.id === providerId);
+  return p ? p.name : (providerId || "自定义厂商");
+}
+
+function _llmFormatLabel(fmt) {
+  const map = {
+    openai: "OpenAI",
+    anthropic: "Anthropic",
+    gemini: "Gemini",
+    custom: "Custom",
+  };
+  return map[fmt] || fmt || "OpenAI";
+}
+
+function _llmRelayBaseForKey(key) {
+  const origin = window.location.origin;
+  const root = (state.llmRelayInfo && state.llmRelayInfo.relay_root_url) || `${origin}${BASE_PATH}/llm`;
+  const openaiUrl = (state.llmRelayInfo && state.llmRelayInfo.relay_openai_base_url) || `${root}/v1`;
+  const fmt = (key && key.api_format) || "openai";
+  if (fmt === "anthropic" || fmt === "gemini") return root;
+  return openaiUrl;
+}
+
+function _copyString(text, okMsg = "已复制到剪贴板") {
+  if (!text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(
+      () => toast(okMsg, "success"),
+      () => toast("复制失败，请手动复制", "error")
+    );
+  } else {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      toast(okMsg, "success");
+    } catch (_) {
+      toast("复制失败，请手动复制", "error");
+    }
+    document.body.removeChild(ta);
+  }
+}
+
+function copyLlmInput(inputId) {
+  const el = document.getElementById(inputId);
+  if (el && el.value) _copyString(el.value);
+}
+
+async function loadLlmView() {
+  await Promise.all([loadLlmProviders(), loadLlmKeys(), loadProxies()]);
+}
+
+async function loadLlmProviders() {
+  try {
+    const data = await api("/api/llm/providers");
+    state.llmProviders = data.providers || [];
+    state.llmRelayInfo = data;
+    const oaiEl = document.getElementById("llmRelayOpenAiUrl");
+    const rootEl = document.getElementById("llmRelayRootUrl");
+    if (oaiEl) oaiEl.value = data.relay_openai_base_url || `${window.location.origin}${BASE_PATH}/llm/v1`;
+    if (rootEl) rootEl.value = data.relay_root_url || `${window.location.origin}${BASE_PATH}/llm`;
+    renderLlmProviderPicker();
+    renderLlmProviderFilters();
+  } catch (err) {
+    toast(`加载模型厂商列表失败: ${err.message}`, "error");
+  }
+}
+
+async function loadLlmKeys() {
+  try {
+    state.llmKeys = (await api("/api/llm/keys")) || [];
+    renderLlmProviderFilters();
+    renderLlmKeysTable();
+  } catch (err) {
+    toast(`加载模型密钥失败: ${err.message}`, "error");
+  }
+}
+
+function setLlmProviderFilter(pid) {
+  state.llmProviderFilter = pid || "all";
+  renderLlmProviderFilters();
+  renderLlmKeysTable();
+}
+
+function renderLlmProviderFilters() {
+  const bar = document.getElementById("llmProviderFilterBar");
+  if (!bar) return;
+  const keys = state.llmKeys || [];
+  const counts = {};
+  keys.forEach((k) => {
+    counts[k.provider] = (counts[k.provider] || 0) + 1;
+  });
+  const activeProviders = Object.keys(counts);
+  const chips = [
+    `<button type="button" class="chip ${state.llmProviderFilter === "all" ? "active" : ""}" onclick="setLlmProviderFilter('all')">全部 ${keys.length}</button>`,
+  ];
+  activeProviders.forEach((pid) => {
+    chips.push(
+      `<button type="button" class="chip ${state.llmProviderFilter === pid ? "active" : ""}" onclick="setLlmProviderFilter('${esc(pid)}')">${esc(_llmProviderLabel(pid))} ${counts[pid]}</button>`
+    );
+  });
+  bar.innerHTML = chips.join("");
+}
+
+function renderLlmKeysTable() {
+  const tbody = document.getElementById("llmKeysBody");
+  const countEl = document.getElementById("llmKeysCount");
+  if (!tbody) return;
+  const all = state.llmKeys || [];
+  const q = ((document.getElementById("llmSearchInput") || {}).value || "").trim().toLowerCase();
+  const list = all.filter((k) => {
+    if (state.llmProviderFilter !== "all" && k.provider !== state.llmProviderFilter) return false;
+    if (!q) return true;
+    const hay = `${k.name} ${k.provider} ${_llmProviderLabel(k.provider)} ${k.base_url} ${k.default_model} ${k.notes}`.toLowerCase();
+    return hay.includes(q);
+  });
+  if (countEl) countEl.textContent = `${list.length} / ${all.length} 条`;
+
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state" style="padding:36px;">${
+      all.length ? "没有匹配的模型密钥" : "暂无个人模型密钥，点击右上角「+ 添加模型密钥」配置"
+    }</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = list
+    .map((k) => {
+      const providerName = _llmProviderLabel(k.provider);
+      const fmtLabel = _llmFormatLabel(k.api_format);
+      const proxyHtml = k.use_proxy
+        ? `<div class="llm-cell-main" data-tip="${esc(k.proxy_url)}"><span class="badge badge-info">${esc(k.proxy_name || "已启用代理")}</span></div><div class="llm-cell-sub mono">${esc(k.proxy_url)}</div>`
+        : `<span style="color:var(--text-muted);font-size:12px;">直连</span>`;
+      const statusBadge = k.is_active
+        ? `<span class="badge badge-success">已启用</span>`
+        : `<span class="badge badge-muted">已停用</span>`;
+      const errTip = k.last_error
+        ? `<span class="badge badge-danger" data-tip="${esc(k.last_error)}">异常</span>`
+        : "";
+      const usedMeta = k.last_used_at
+        ? `${k.request_count || 0} 次 · ${fmtDateTimeShort(k.last_used_at)}`
+        : `${k.request_count || 0} 次调用`;
+      return `
+      <tr>
+        <td>
+          <div class="llm-cell-main" data-full="${esc(k.name)}">${esc(k.name)}</div>
+          <div class="llm-cell-sub">
+            <span class="badge">${esc(providerName)}</span>
+            <span class="mono">${esc(fmtLabel)}</span>
+          </div>
+        </td>
+        <td>
+          <div class="llm-cell-main mono" style="font-size:12px;font-weight:500;" data-full="${esc(k.base_url)}">${esc(k.base_url)}</div>
+          <div class="llm-cell-sub mono">${esc(k.default_model || "未指定默认模型")}</div>
+        </td>
+        <td>${proxyHtml}</td>
+        <td>
+          <div class="mono" style="font-size:12px;color:var(--text-muted);">${esc(k.api_key_masked || "已加密")}</div>
+          <div class="llm-token-row">
+            <button type="button" class="llm-token-chip mono" data-tip="点击复制平台转发令牌" onclick="copyLlmRelayToken(${k.id})">${esc(k.relay_token_prefix || "cp_llm_...")}</button>
+          </div>
+        </td>
+        <td>
+          <div style="display:flex;align-items:center;gap:6px;">${statusBadge}${errTip}</div>
+          <div class="llm-cell-sub">${esc(usedMeta)}</div>
+        </td>
+        <td style="text-align:right;">
+          <div class="action-row" style="justify-content:flex-end;">
+            <button type="button" class="btn btn-xs btn-primary" onclick="openLlmUsageModal(${k.id})">接入</button>
+            <button type="button" class="btn btn-xs" id="llmTestBtn-${k.id}" onclick="testLlmKey(${k.id})">测试</button>
+            <button type="button" class="btn btn-xs" onclick="openLlmKeyModal(${k.id})">编辑</button>
+            <button type="button" class="btn btn-xs btn-danger" onclick="deleteLlmKey(${k.id}, '${esc(k.name)}')">删除</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function renderLlmProviderPicker() {
+  const grid = document.getElementById("llmProviderGrid");
+  if (!grid) return;
+  const cur = (document.getElementById("llmProviderId") || {}).value || "openai";
+  const providers = state.llmProviders || [];
+  grid.innerHTML = providers
+    .map((p) => {
+      const active = p.id === cur ? "active" : "";
+      const meta = p.id === "custom" ? "任意兼容地址" : (p.suggest_proxy ? "建议代理" : "国内直连");
+      return `
+      <button type="button" class="llm-provider-pill ${active}" data-provider="${esc(p.id)}" onclick="selectLlmProvider('${esc(p.id)}')">
+        <span class="llm-provider-pill-name">${esc(p.name)}</span>
+        <span class="llm-provider-pill-meta">${esc(meta)}</span>
+      </button>`;
+    })
+    .join("");
+}
+
+function selectLlmProvider(providerId, preserveCustomValues = false) {
+  const pidEl = document.getElementById("llmProviderId");
+  if (pidEl) pidEl.value = providerId;
+  document.querySelectorAll("#llmProviderGrid .llm-provider-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.provider === providerId);
+  });
+  const preset = (state.llmProviders || []).find((p) => p.id === providerId);
+  if (!preset || preserveCustomValues) return;
+
+  const baseEl = document.getElementById("llmBaseUrl");
+  const fmtEl = document.getElementById("llmApiFormat");
+  const modelEl = document.getElementById("llmDefaultModel");
+  const keyEl = document.getElementById("llmApiKey");
+
+  if (baseEl) {
+    baseEl.value = preset.base_url || "";
+    baseEl.placeholder = preset.base_url || "https://your-llm-gateway.example.com/v1";
+  }
+  if (fmtEl) fmtEl.value = preset.api_format || "openai";
+  if (modelEl) {
+    modelEl.value = preset.default_model || "";
+    modelEl.placeholder = preset.default_model || "如 gpt-4o-mini";
+  }
+  if (keyEl && !document.getElementById("llmKeyId").value) {
+    keyEl.placeholder = preset.key_placeholder || "输入上游 API Key";
+  }
+}
+
+function toggleLlmKeyVisibility() {
+  const inp = document.getElementById("llmApiKey");
+  const btn = document.getElementById("llmApiKeyToggleBtn");
+  if (!inp || !btn) return;
+  const isPw = inp.type === "password";
+  inp.type = isPw ? "text" : "password";
+  btn.textContent = isPw ? "隐藏" : "显示";
+}
+
+function populateLlmProxySelect(selectedId = "") {
+  const sel = document.getElementById("llmProxyId");
+  if (!sel) return;
+  const curVal = selectedId ? String(selectedId) : "";
+  const proxies = state.proxies || [];
+  sel.innerHTML =
+    `<option value="">直连</option>` +
+    proxies
+      .map((p) => `<option value="${p.id}" ${curVal === String(p.id) ? "selected" : ""}>${esc(p.name)} (${esc(p.url)})</option>`)
+      .join("");
+}
+
+async function openLlmKeyModal(keyId = null) {
+  if (!state.llmProviders || !state.llmProviders.length) await loadLlmProviders();
+  if (!state.proxies || !state.proxies.length) await loadProxies();
+
+  const form = document.getElementById("llmKeyForm");
+  if (form) form.reset();
+  const keyInp = document.getElementById("llmApiKey");
+  const toggleBtn = document.getElementById("llmApiKeyToggleBtn");
+  if (keyInp) keyInp.type = "password";
+  if (toggleBtn) toggleBtn.textContent = "显示";
+
+  const isEdit = !!keyId;
+  const existing = isEdit ? (state.llmKeys || []).find((k) => k.id === keyId) : null;
+  document.getElementById("llmKeyId").value = existing ? String(existing.id) : "";
+  document.getElementById("llmKeyModalTitle").textContent = existing ? `编辑模型密钥 · ${existing.name}` : "添加模型密钥";
+  document.getElementById("llmApiKeyHint").textContent = existing ? "留空保持不变" : "*";
+  if (keyInp) keyInp.required = !existing;
+
+  renderLlmProviderPicker();
+
+  if (existing) {
+    selectLlmProvider(existing.provider || "custom", true);
+    document.getElementById("llmKeyName").value = existing.name || "";
+    document.getElementById("llmApiFormat").value = existing.api_format || "openai";
+    document.getElementById("llmBaseUrl").value = existing.base_url || "";
+    document.getElementById("llmDefaultModel").value = existing.default_model || "";
+    document.getElementById("llmNotes").value = existing.notes || "";
+    document.getElementById("llmIsActive").checked = !!existing.is_active;
+    if (keyInp) keyInp.placeholder = `当前: ${existing.api_key_masked || "已加密"}，留空保持不变`;
+    populateLlmProxySelect(existing.proxy_id || "");
+  } else {
+    selectLlmProvider("openai", false);
+    document.getElementById("llmIsActive").checked = true;
+    populateLlmProxySelect("");
+  }
+
+  openModal("llmKeyModal");
+}
+
+async function submitLlmKeyForm(e) {
+  e.preventDefault();
+  const id = document.getElementById("llmKeyId").value;
+  const proxyVal = document.getElementById("llmProxyId").value;
+  const apiKeyVal = document.getElementById("llmApiKey").value.trim();
+
+  const payload = {
+    provider: document.getElementById("llmProviderId").value || "custom",
+    name: document.getElementById("llmKeyName").value.trim(),
+    api_format: document.getElementById("llmApiFormat").value,
+    base_url: document.getElementById("llmBaseUrl").value.trim(),
+    default_model: document.getElementById("llmDefaultModel").value.trim(),
+    is_active: document.getElementById("llmIsActive").checked,
+    notes: document.getElementById("llmNotes").value.trim(),
+  };
+
+  if (proxyVal) {
+    payload.proxy_id = Number(proxyVal);
+  } else if (id) {
+    payload.clear_proxy = true;
+  } else {
+    payload.proxy_id = null;
+  }
+
+  if (apiKeyVal) {
+    payload.api_key = apiKeyVal;
+  } else if (!id) {
+    toast("请输入上游 API Key", "error");
+    return;
+  }
+
+  const btn = document.getElementById("llmKeySaveBtn");
+  if (btn) btn.disabled = true;
+  try {
+    if (id) {
+      await api(`/api/llm/keys/${id}/update`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast("模型密钥已更新", "success");
+    } else {
+      const created = await api("/api/llm/keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      toast("模型密钥已保存", "success");
+      closeModal("llmKeyModal");
+      await loadLlmKeys();
+      if (created && created.id) openLlmUsageModal(created.id);
+      return;
+    }
+    closeModal("llmKeyModal");
+    await loadLlmKeys();
+  } catch (err) {
+    toast(`保存失败: ${err.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function copyLlmRelayToken(keyId) {
+  const k = (state.llmKeys || []).find((x) => x.id === keyId);
+  if (!k || !k.relay_token) {
+    toast("未找到转发令牌", "error");
+    return;
+  }
+  _copyString(k.relay_token, "已复制平台转发令牌");
+}
+
+async function testLlmKey(keyId) {
+  const btn = document.getElementById(`llmTestBtn-${keyId}`);
+  const oldText = btn ? btn.textContent : "测试";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+  }
+  try {
+    const res = await api(`/api/llm/keys/${keyId}/test`, { method: "POST" });
+    toast(res.message || (res.ok ? "连接成功" : "连接失败"), res.ok ? "success" : "error");
+    await loadLlmKeys();
+  } catch (err) {
+    toast(`测试失败: ${err.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldText;
+    }
+  }
+}
+
+async function deleteLlmKey(keyId, name) {
+  if (!(await confirmAction({
+    title: "确认删除模型密钥",
+    message: `确定删除模型密钥「${name}」吗？删除后对应平台转发令牌将立即失效。`,
+    confirmText: "确认删除",
+    danger: true,
+  }))) return;
+  try {
+    await api(`/api/llm/keys/${keyId}/delete`, { method: "POST" });
+    toast("模型密钥已删除", "success");
+    await loadLlmKeys();
+  } catch (err) {
+    toast(`删除失败: ${err.message}`, "error");
+  }
+}
+
+function openLlmUsageModal(keyId) {
+  const k = (state.llmKeys || []).find((x) => x.id === keyId);
+  if (!k) return;
+  state.llmUsageKeyId = keyId;
+  state.llmUsageTab = "env";
+  document.getElementById("llmUsageTitle").textContent = `客机接入示例 · ${k.name}`;
+  document.getElementById("llmUsageSub").textContent = `${_llmProviderLabel(k.provider)} · ${_llmFormatLabel(k.api_format)} · ${k.use_proxy ? `代理: ${k.proxy_name}` : "直连"}`;
+  document.getElementById("llmUsageBaseUrl").value = _llmRelayBaseForKey(k);
+  document.getElementById("llmUsageToken").value = k.relay_token || "";
+  setLlmUsageTab("env");
+  openModal("llmUsageModal");
+}
+
+function setLlmUsageTab(tab) {
+  state.llmUsageTab = tab;
+  document.getElementById("llmTabEnv").classList.toggle("active", tab === "env");
+  document.getElementById("llmTabPython").classList.toggle("active", tab === "python");
+  document.getElementById("llmTabCurl").classList.toggle("active", tab === "curl");
+  renderLlmUsageSnippet();
+}
+
+function renderLlmUsageSnippet() {
+  const k = (state.llmKeys || []).find((x) => x.id === state.llmUsageKeyId);
+  const codeEl = document.getElementById("llmUsageCode");
+  if (!k || !codeEl) return;
+
+  const baseUrl = _llmRelayBaseForKey(k);
+  const token = k.relay_token || "<YOUR_RELAY_TOKEN>";
+  const model = k.default_model || (k.api_format === "anthropic" ? "claude-sonnet-4-20250514" : "gpt-4o-mini");
+  const fmt = k.api_format || "openai";
+
+  let text = "";
+  if (state.llmUsageTab === "env") {
+    if (fmt === "anthropic") {
+      text = `ANTHROPIC_BASE_URL=${baseUrl}\nANTHROPIC_API_KEY=${token}\nANTHROPIC_MODEL=${model}`;
+    } else if (fmt === "gemini") {
+      text = `GEMINI_API_BASE=${baseUrl}\nGEMINI_API_KEY=${token}\nGEMINI_MODEL=${model}`;
+    } else {
+      text = `OPENAI_BASE_URL=${baseUrl}\nOPENAI_API_KEY=${token}\nOPENAI_MODEL=${model}`;
+    }
+  } else if (state.llmUsageTab === "python") {
+    if (fmt === "anthropic") {
+      text =
+        `import anthropic\n\n` +
+        `client = anthropic.Anthropic(\n` +
+        `    base_url="${baseUrl}",\n` +
+        `    api_key="${token}",\n` +
+        `)\n` +
+        `msg = client.messages.create(\n` +
+        `    model="${model}",\n` +
+        `    max_tokens=256,\n` +
+        `    messages=[{"role": "user", "content": "Hello"}],\n` +
+        `)\n` +
+        `print(msg.content[0].text)`;
+    } else {
+      text =
+        `from openai import OpenAI\n\n` +
+        `client = OpenAI(\n` +
+        `    base_url="${baseUrl}",\n` +
+        `    api_key="${token}",\n` +
+        `)\n` +
+        `resp = client.chat.completions.create(\n` +
+        `    model="${model}",\n` +
+        `    messages=[{"role": "user", "content": "Hello"}],\n` +
+        `)\n` +
+        `print(resp.choices[0].message.content)`;
+    }
+  } else {
+    if (fmt === "anthropic") {
+      text =
+        `curl -sS "${baseUrl}/v1/messages" \\\n` +
+        `  -H "x-api-key: ${token}" \\\n` +
+        `  -H "anthropic-version: 2023-06-01" \\\n` +
+        `  -H "content-type: application/json" \\\n` +
+        `  -d '{"model":"${model}","max_tokens":128,"messages":[{"role":"user","content":"Hello"}]}'`;
+    } else if (fmt === "gemini") {
+      text =
+        `curl -sS "${baseUrl}/v1beta/models/${model}:generateContent" \\\n` +
+        `  -H "x-goog-api-key: ${token}" \\\n` +
+        `  -H "content-type: application/json" \\\n` +
+        `  -d '{"contents":[{"parts":[{"text":"Hello"}]}]}'`;
+    } else {
+      text =
+        `curl -sS "${baseUrl}/chat/completions" \\\n` +
+        `  -H "Authorization: Bearer ${token}" \\\n` +
+        `  -H "Content-Type: application/json" \\\n` +
+        `  -d '{"model":"${model}","messages":[{"role":"user","content":"Hello"}]}'`;
+    }
+  }
+  codeEl.textContent = text;
+}
+
+function copyLlmUsageSnippet() {
+  const codeEl = document.getElementById("llmUsageCode");
+  if (codeEl && codeEl.textContent) _copyString(codeEl.textContent, "已复制接入代码");
+}
+
+async function rotateLlmRelayToken() {
+  const kid = state.llmUsageKeyId;
+  if (!kid) return;
+  if (!(await confirmAction({
+    title: "确认重置平台转发令牌",
+    message: "重置后旧的平台转发令牌将立即失效，客机任务需要更新为新令牌。",
+    confirmText: "确认重置",
+    danger: true,
+  }))) return;
+  try {
+    const updated = await api(`/api/llm/keys/${kid}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rotate_relay_token: true }),
+    });
+    toast("转发令牌已重置", "success");
+    await loadLlmKeys();
+    if (updated && updated.id) openLlmUsageModal(updated.id);
+  } catch (err) {
+    toast(`重置失败: ${err.message}`, "error");
   }
 }
 

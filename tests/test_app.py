@@ -726,7 +726,7 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     )
     assert r_list.status_code == 200
     tools = r_list.json()["result"]["tools"]
-    assert len(tools) == 27
+    assert len(tools) == 33
     by_name = {t["name"]: t for t in tools}
     for t in tools:
         ann = t.get("annotations")
@@ -740,11 +740,11 @@ def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
     assert by_name["delete_task"]["annotations"]["destructiveHint"] is True
     assert by_name["stop_colab_server"]["annotations"]["destructiveHint"] is True
 
-    # 2. First call injects _mcp_update_notice with v2.8.0; second call does not
+    # 2. First call injects _mcp_update_notice with v2.9.0; second call does not
     d1, err1 = mcp_call("list_proxies", {}, req_id=101)
     assert not err1
     assert "_mcp_update_notice" in d1
-    assert "v2.8.0" in d1["_mcp_update_notice"]
+    assert "v2.9.0" in d1["_mcp_update_notice"]
     d2, err2 = mcp_call("list_proxies", {}, req_id=102)
     assert not err2
     assert "_mcp_update_notice" not in d2
@@ -1120,5 +1120,222 @@ def test_colab_instance_visibility_isolated_per_user(client: TestClient):
     assert s_a["name"] in names_a and s_b["name"] not in names_a
     assert s_b["name"] in names_b and s_a["name"] not in names_b
     assert s_a["name"] in names_admin and s_b["name"] in names_admin
+
+
+def test_llm_keys_isolation_proxy_relay_and_mcp(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    import app.llm_gateway as lg
+
+    admin_h = _login_headers(client)
+    u1 = client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "llm_alice", "password": "pass-alice", "display_name": "Alice", "role": "member"},
+    ).json()
+    u2 = client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "llm_bob", "password": "pass-bob", "display_name": "Bob", "role": "member"},
+    ).json()
+    h_alice = _login_headers(client, "llm_alice", "pass-alice")
+    h_bob = _login_headers(client, "llm_bob", "pass-bob")
+
+    # 1. Preset providers list includes OpenAI, Anthropic, DeepSeek, Custom
+    r_prov = client.get(f"{PREFIX}/api/llm/providers", headers=h_alice)
+    assert r_prov.status_code == 200
+    prov_ids = {p["id"] for p in r_prov.json()["providers"]}
+    assert {"openai", "anthropic", "deepseek", "gemini", "custom"}.issubset(prov_ids)
+
+    # 2. Create a shared platform proxy and reuse it in LLM key
+    r_px = client.post(
+        f"{PREFIX}/api/proxies",
+        headers=admin_h,
+        json={"name": "llm-socks", "url": "socks5://127.0.0.1:10808", "username": "u", "password": "p"},
+    )
+    assert r_px.status_code == 200
+    proxy_id = r_px.json()["id"]
+
+    # 3. Alice creates two keys for the same provider (OpenAI) + one Anthropic + one custom provider
+    r_k1 = client.post(
+        f"{PREFIX}/api/llm/keys",
+        headers=h_alice,
+        json={"provider": "openai", "name": "OpenAI-主力", "api_key": "sk-real-openai-1111", "proxy_id": proxy_id},
+    )
+    assert r_k1.status_code == 200
+    k1 = r_k1.json()
+    assert k1["base_url"] == "https://api.openai.com/v1"
+    assert k1["use_proxy"] is True
+    assert k1["proxy_name"] == "llm-socks"
+    assert k1["relay_token"].startswith("cp_llm_")
+    assert "api_key" not in k1
+    assert k1["api_key_masked"] == "sk-rea...1111"
+
+    r_k2 = client.post(
+        f"{PREFIX}/api/llm/keys",
+        headers=h_alice,
+        json={"provider": "openai", "name": "OpenAI-备用", "api_key": "sk-real-openai-2222"},
+    )
+    assert r_k2.status_code == 200
+
+    r_k3 = client.post(
+        f"{PREFIX}/api/llm/keys",
+        headers=h_alice,
+        json={"provider": "anthropic", "name": "Claude-主力", "api_key": "sk-ant-real-3333", "proxy_id": proxy_id},
+    )
+    assert r_k3.status_code == 200
+    k3 = r_k3.json()
+    assert k3["api_format"] == "anthropic"
+
+    r_k4 = client.post(
+        f"{PREFIX}/api/llm/keys",
+        headers=h_alice,
+        json={
+            "provider": "custom",
+            "name": "自建-vLLM",
+            "base_url": "https://my-vllm.internal/v1/",
+            "api_key": "vllm-secret-4444",
+            "default_model": "qwen2.5-72b",
+        },
+    )
+    assert r_k4.status_code == 200
+    assert r_k4.json()["base_url"] == "https://my-vllm.internal/v1"
+
+    # 4. Strict per-user isolation: Bob AND Admin cannot see/edit/delete Alice's keys
+    assert len(client.get(f"{PREFIX}/api/llm/keys", headers=h_alice).json()) == 4
+    assert client.get(f"{PREFIX}/api/llm/keys", headers=h_bob).json() == []
+    assert client.get(f"{PREFIX}/api/llm/keys", headers=admin_h).json() == []
+    assert client.post(f"{PREFIX}/api/llm/keys/{k1['id']}/update", headers=h_bob, json={"name": "hacked"}).status_code == 404
+    assert client.post(f"{PREFIX}/api/llm/keys/{k1['id']}/update", headers=admin_h, json={"name": "hacked"}).status_code == 404
+    assert client.post(f"{PREFIX}/api/llm/keys/{k1['id']}/delete", headers=admin_h).status_code == 404
+
+    # Bob can use the exact same key name "OpenAI-主力" without conflict
+    r_bob_k = client.post(
+        f"{PREFIX}/api/llm/keys",
+        headers=h_bob,
+        json={"provider": "openai", "name": "OpenAI-主力", "api_key": "sk-bob-key-9999"},
+    )
+    assert r_bob_k.status_code == 200
+
+    # 5. Relay gateway forwarding (mock httpx.AsyncClient to capture upstream URL, headers, and proxy)
+    captured: list = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes, status_code: int = 200):
+            self._payload = payload
+            self.status_code = status_code
+            self.headers = {"content-type": "application/json"}
+
+        async def aiter_bytes(self):
+            yield self._payload
+
+        async def aclose(self):
+            return None
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def build_request(self, method, url, headers=None, content=None):
+            return {"method": method, "url": url, "headers": dict(headers or {}), "content": content}
+
+        async def send(self, req, stream=False):
+            captured.append({"client_kwargs": dict(self.kwargs), "req": req, "stream": stream})
+            return _FakeResp(b'{"id":"chatcmpl-ok","choices":[{"message":{"content":"hi"}}]}')
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(lg.httpx, "AsyncClient", _FakeAsyncClient)
+
+    # OpenAI relay via /llm/v1/chat/completions with proxy
+    r_relay_oai = client.post(
+        f"{PREFIX}/llm/v1/chat/completions",
+        headers={"Authorization": f"Bearer {k1['relay_token']}"},
+        json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r_relay_oai.status_code == 200
+    assert r_relay_oai.json()["id"] == "chatcmpl-ok"
+    assert captured[-1]["req"]["url"] == "https://api.openai.com/v1/chat/completions"
+    assert captured[-1]["req"]["headers"]["authorization"] == "Bearer sk-real-openai-1111"
+    assert captured[-1]["client_kwargs"]["proxy"] == "socks5://u:p@127.0.0.1:10808"
+
+    # Anthropic relay via /llm/v1/messages using x-api-key
+    r_relay_ant = client.post(
+        f"{PREFIX}/llm/v1/messages",
+        headers={"x-api-key": k3["relay_token"]},
+        json={"model": "claude-sonnet-4-20250514", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r_relay_ant.status_code == 200
+    assert captured[-1]["req"]["url"] == "https://api.anthropic.com/v1/messages"
+    assert captured[-1]["req"]["headers"]["x-api-key"] == "sk-ant-real-3333"
+    assert captured[-1]["req"]["headers"]["anthropic-version"] == "2023-06-01"
+    assert "authorization" not in {k.lower() for k in captured[-1]["req"]["headers"]}
+
+    # Usage count incremented
+    alice_keys = {k["id"]: k for k in client.get(f"{PREFIX}/api/llm/keys", headers=h_alice).json()}
+    assert alice_keys[k1["id"]]["request_count"] == 1
+    assert alice_keys[k3["id"]]["request_count"] == 1
+
+    # Rotating relay token invalidates old token
+    r_rot = client.post(
+        f"{PREFIX}/api/llm/keys/{k1['id']}/update",
+        headers=h_alice,
+        json={"rotate_relay_token": True},
+    )
+    assert r_rot.status_code == 200
+    new_tok = r_rot.json()["relay_token"]
+    assert new_tok != k1["relay_token"]
+    r_old = client.post(
+        f"{PREFIX}/llm/v1/chat/completions",
+        headers={"Authorization": f"Bearer {k1['relay_token']}"},
+        json={"model": "gpt-4o-mini", "messages": []},
+    )
+    assert r_old.status_code == 401
+    r_new = client.post(
+        f"{PREFIX}/llm/v1/chat/completions",
+        headers={"Authorization": f"Bearer {new_tok}"},
+        json={"model": "gpt-4o-mini", "messages": []},
+    )
+    assert r_new.status_code == 200
+
+    # Deleting the shared proxy cleanly falls back LLM key to direct
+    assert client.post(f"{PREFIX}/api/proxies/{proxy_id}/delete", headers=admin_h).status_code == 200
+    alice_keys_after = {k["id"]: k for k in client.get(f"{PREFIX}/api/llm/keys", headers=h_alice).json()}
+    assert alice_keys_after[k1["id"]]["proxy_id"] is None
+    assert alice_keys_after[k1["id"]]["use_proxy"] is False
+
+    # 6. MCP tools parity & per-user isolation
+    mcp_alice_key = client.post(f"{PREFIX}/api/mcp-keys", headers=h_alice, json={"name": "alice-mcp"}).json()["key"]
+    mcp_bob_key = client.post(f"{PREFIX}/api/mcp-keys", headers=h_bob, json={"name": "bob-mcp"}).json()["key"]
+
+    def _mcp(key: str, tool: str, args: dict):
+        r = client.post(
+            f"{PREFIX}/mcp",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}},
+        )
+        assert r.status_code == 200
+        return json.loads(r.json()["result"]["content"][0]["text"])
+
+    mc_prov = _mcp(mcp_alice_key, "list_llm_providers", {})
+    assert any(p["id"] == "deepseek" for p in mc_prov["providers"])
+
+    mc_create = _mcp(
+        mcp_alice_key,
+        "create_llm_key",
+        {"provider": "deepseek", "name": "DS-MCP", "api_key": "sk-ds-mcp-5555"},
+    )
+    assert mc_create["ok"] is True
+    ds_id = mc_create["key"]["id"]
+
+    # Bob's MCP cannot see or delete Alice's DS-MCP key
+    bob_list = _mcp(mcp_bob_key, "list_llm_keys", {})
+    assert all(k["id"] != ds_id for k in bob_list["keys"])
+    bob_del = _mcp(mcp_bob_key, "delete_llm_key", {"key_id": ds_id})
+    assert bob_del["ok"] is False
+
+    # Alice can delete her own key via MCP
+    alice_del = _mcp(mcp_alice_key, "delete_llm_key", {"key_id": ds_id})
+    assert alice_del["ok"] is True
+
 
 

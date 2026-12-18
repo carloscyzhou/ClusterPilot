@@ -181,3 +181,31 @@ class McpKeyUpdateRequest(BaseModel):
     expires_at: Optional[float] = Field(default=None)
     expires_in_days: Optional[int] = Field(default=None, ge=1, le=3650)
     clear_expiry: bool = Field(default=False)
+
+
+# ---------------- LLM Provider Keys & Relay ----------------
+
+class LlmKeyCreate(BaseModel):
+    provider: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    base_url: str = Field(default="", max_length=500)
+    api_format: Optional[str] = Field(default=None, pattern="^(openai|anthropic|gemini|custom)$")
+    api_key: str = Field(..., min_length=1, max_length=2048)
+    default_model: str = Field(default="", max_length=200)
+    proxy_id: Optional[int] = None
+    is_active: bool = True
+    notes: str = Field(default="", max_length=1000)
+
+
+class LlmKeyUpdate(BaseModel):
+    provider: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    base_url: Optional[str] = Field(default=None, max_length=500)
+    api_format: Optional[str] = Field(default=None, pattern="^(openai|anthropic|gemini|custom)$")
+    api_key: Optional[str] = Field(default=None, max_length=2048)
+    default_model: Optional[str] = Field(default=None, max_length=200)
+    proxy_id: Optional[int] = None
+    clear_proxy: bool = False
+    is_active: Optional[bool] = None
+    rotate_relay_token: bool = False
+    notes: Optional[str] = Field(default=None, max_length=1000)

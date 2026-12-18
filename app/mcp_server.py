@@ -10,11 +10,17 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from app import __version__
-MCP_TOOLS_VERSION = "2.8.0"
+MCP_TOOLS_VERSION = "2.9.0"
 _NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
 from app.config import BASE_PATH
+from app.llm_gateway import (
+    list_llm_providers,
+    normalize_base_url,
+    resolve_provider_defaults,
+    test_llm_connection,
+)
 from app.models import OccupancyConfig
 from app.occupancy import apply_occupancy_config_smoothly, deploy_occupier, get_occupier_logs, start_occupier, stop_occupier
 from app.scheduler import (
@@ -395,6 +401,78 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "list_llm_providers",
+        "description": "获取平台内置的常用大模型厂商预设列表（OpenAI、Anthropic、DeepSeek、Gemini、OpenRouter、阿里云百炼、智谱等）及默认接口地址与协议格式。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_llm_keys",
+        "description": "列出当前用户个人保存的大模型 API Key 配置与平台转发令牌（严格按用户隔离，不可跨用户查看或分享）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "create_llm_key",
+        "description": "为当前用户保存一个新的大模型 API Key 配置（同一厂商可保存多个 Key，支持自定义厂商链接与复用平台网络代理），返回平台转发令牌供客机任务调用。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider": {"type": "string", "description": "厂商标识（如 openai / anthropic / deepseek / gemini / openrouter / custom 等，可用 list_llm_providers 查询）"},
+                "name": {"type": "string", "description": "配置名称（当前用户内唯一，如 OpenAI-主力）"},
+                "api_key": {"type": "string", "description": "上游大模型厂商的真实 API Key"},
+                "base_url": {"type": "string", "description": "可选，上游接口地址 Base URL；预设厂商可留空自动填入，custom 厂商必填"},
+                "api_format": {"type": "string", "enum": ["openai", "anthropic", "gemini", "custom"], "description": "可选，协议格式，预设厂商自动匹配"},
+                "default_model": {"type": "string", "description": "可选，默认模型名称（如 gpt-4o-mini / deepseek-chat）"},
+                "proxy_id": {"type": "integer", "description": "可选，绑定平台网络代理 ID（与客机复用同一套代理，可用 list_proxies 查询）"},
+                "is_active": {"type": "boolean", "default": True, "description": "是否启用转发"},
+                "notes": {"type": "string", "default": ""},
+            },
+            "required": ["provider", "name", "api_key"],
+        },
+    },
+    {
+        "name": "update_llm_key",
+        "description": "修改当前用户的个人大模型 API Key 配置（支持更换上游 Key、修改代理、启停或轮换平台转发令牌）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key_id": {"type": "integer", "description": "模型密钥 ID"},
+                "name": {"type": "string"},
+                "base_url": {"type": "string"},
+                "api_format": {"type": "string", "enum": ["openai", "anthropic", "gemini", "custom"]},
+                "api_key": {"type": "string", "description": "可选，新的上游 API Key"},
+                "default_model": {"type": "string"},
+                "proxy_id": {"type": "integer", "description": "可选，绑定代理 ID"},
+                "clear_proxy": {"type": "boolean", "default": False, "description": "设为 true 清除代理改为直连"},
+                "is_active": {"type": "boolean"},
+                "rotate_relay_token": {"type": "boolean", "default": False, "description": "设为 true 重新生成平台转发令牌"},
+                "notes": {"type": "string"},
+            },
+            "required": ["key_id"],
+        },
+    },
+    {
+        "name": "delete_llm_key",
+        "description": "删除当前用户的个人大模型 API Key 配置，对应平台转发令牌立即失效。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key_id": {"type": "integer", "description": "模型密钥 ID"},
+            },
+            "required": ["key_id"],
+        },
+    },
+    {
+        "name": "test_llm_key",
+        "description": "测试当前用户指定大模型 API Key 的上游连通性（如绑定了代理则经由代理发起测试）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key_id": {"type": "integer", "description": "模型密钥 ID"},
+            },
+            "required": ["key_id"],
+        },
+    },
 ]
 
 # MCP ToolAnnotations (2025-03-26 spec):
@@ -416,6 +494,9 @@ _TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "list_resource_groups": {"title": "列出资源组", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "get_server_history": {"title": "查询节点历史记录", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "list_audit_logs": {"title": "查询审计日志", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_llm_providers": {"title": "列出大模型厂商预设", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_llm_keys": {"title": "列出个人大模型密钥", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "test_llm_key": {"title": "测试大模型连通性", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
     # --- Edit / Non-destructive Write (编辑与调度类) ---
     "add_server": {"title": "添加算力节点", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     "update_server": {"title": "修改算力节点配置", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -426,11 +507,14 @@ _TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "refresh_colab_accounts": {"title": "刷新 Colab 余额", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
     "reorder_task_queue": {"title": "调整任务队列顺序", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "upload_remote_file": {"title": "上传文件到客机", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "create_llm_key": {"title": "保存个人大模型密钥", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "update_llm_key": {"title": "修改个人大模型密钥", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     # --- Destructive (高风险/删除与停机类) ---
     "remove_server": {"title": "删除算力节点", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     "control_task": {"title": "控制任务生命周期", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     "delete_task": {"title": "删除训练任务", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     "stop_colab_server": {"title": "停机释放 Colab 实例", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+    "delete_llm_key": {"title": "删除个人大模型密钥", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
 }
 
 for _tool in TOOLS_SPEC:
@@ -1188,6 +1272,133 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         )
         return {"logs": logs}
 
+    if name == "list_llm_providers":
+        return {
+            "providers": list_llm_providers(),
+            "relay_path_prefix": f"{BASE_PATH}/llm",
+            "relay_openai_path": f"{BASE_PATH}/llm/v1",
+        }
+
+    if name in ("list_llm_keys", "create_llm_key", "update_llm_key", "delete_llm_key", "test_llm_key"):
+        uid = act.get("user_id")
+        if not uid:
+            return {"ok": False, "error": "大模型密钥严格按个人用户隔离，请使用个人 MCP Key 调用"}
+        uid = int(uid)
+
+        if name == "list_llm_keys":
+            keys = db.list_llm_keys(uid, include_relay_token=True)
+            return {
+                "keys": keys,
+                "relay_path_prefix": f"{BASE_PATH}/llm",
+                "relay_openai_path": f"{BASE_PATH}/llm/v1",
+            }
+
+        if name == "create_llm_key":
+            import sqlite3 as _sqlite3
+            provider = str(args.get("provider") or "").strip()
+            kname = str(args.get("name") or "").strip()
+            api_key = str(args.get("api_key") or "").strip()
+            if not provider or not kname or not api_key:
+                return {"ok": False, "error": "provider、name、api_key 均为必填项"}
+            try:
+                resolved = resolve_provider_defaults(
+                    provider=provider,
+                    base_url=str(args.get("base_url") or ""),
+                    api_format=args.get("api_format"),
+                    default_model=str(args.get("default_model") or ""),
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            proxy_id = args.get("proxy_id")
+            if proxy_id is not None:
+                if not db.get_proxy(int(proxy_id)):
+                    return {"ok": False, "error": f"代理 {proxy_id} 不存在"}
+            try:
+                created = db.create_llm_key(
+                    uid,
+                    {
+                        "provider": resolved["provider"],
+                        "name": kname,
+                        "base_url": resolved["base_url"],
+                        "api_format": resolved["api_format"],
+                        "api_key": api_key,
+                        "default_model": resolved["default_model"],
+                        "proxy_id": int(proxy_id) if proxy_id is not None else None,
+                        "is_active": bool(args.get("is_active", True)),
+                        "notes": str(args.get("notes") or ""),
+                    },
+                )
+            except _sqlite3.IntegrityError:
+                return {"ok": False, "error": f"名称 '{kname}' 已存在"}
+            audit_actor(
+                act,
+                "llm_key.create",
+                target_type="llm_key",
+                target_id=created["id"],
+                target_name=created["name"],
+                detail=f"provider={created['provider']} proxy={created.get('proxy_name') or 'direct'}",
+            )
+            return {"ok": True, "key": created}
+
+        if name == "update_llm_key":
+            import sqlite3 as _sqlite3
+            kid = int(args["key_id"])
+            existing = db.get_llm_key(kid, uid, include_secrets=False, include_relay_token=True)
+            if not existing:
+                return {"ok": False, "error": f"模型密钥 {kid} 不存在或无权访问"}
+            updates: Dict[str, Any] = {}
+            for k in ("name", "base_url", "api_format", "api_key", "default_model", "proxy_id", "clear_proxy", "is_active", "rotate_relay_token", "notes"):
+                if k in args and args[k] is not None:
+                    updates[k] = args[k]
+            if "base_url" in updates:
+                try:
+                    updates["base_url"] = normalize_base_url(str(updates["base_url"]))
+                except ValueError as exc:
+                    return {"ok": False, "error": str(exc)}
+                if not updates["base_url"]:
+                    return {"ok": False, "error": "base_url 不能为空"}
+            if "proxy_id" in updates and not updates.get("clear_proxy"):
+                if not db.get_proxy(int(updates["proxy_id"])):
+                    return {"ok": False, "error": f"代理 {updates['proxy_id']} 不存在"}
+            try:
+                updated = db.update_llm_key(kid, uid, updates)
+            except _sqlite3.IntegrityError:
+                return {"ok": False, "error": "该名称与其他模型密钥冲突"}
+            if not updated:
+                return {"ok": False, "error": f"模型密钥 {kid} 不存在或无权访问"}
+            audit_actor(
+                act,
+                "llm_key.update",
+                target_type="llm_key",
+                target_id=kid,
+                target_name=updated["name"],
+                detail=f"fields={','.join(sorted(updates.keys()))}",
+            )
+            return {"ok": True, "key": updated}
+
+        if name == "delete_llm_key":
+            kid = int(args["key_id"])
+            existing = db.get_llm_key(kid, uid, include_secrets=False, include_relay_token=False)
+            if not existing:
+                return {"ok": False, "error": f"模型密钥 {kid} 不存在或无权访问"}
+            db.delete_llm_key(kid, uid)
+            audit_actor(
+                act,
+                "llm_key.delete",
+                target_type="llm_key",
+                target_id=kid,
+                target_name=existing["name"],
+                detail=f"provider={existing['provider']}",
+            )
+            return {"ok": True, "id": kid}
+
+        if name == "test_llm_key":
+            kid = int(args["key_id"])
+            key_rec = db.get_llm_key(kid, uid, include_secrets=True, include_relay_token=False)
+            if not key_rec:
+                return {"ok": False, "error": f"模型密钥 {kid} 不存在或无权访问"}
+            return asyncio.run(test_llm_connection(key_rec))
+
     raise ValueError(f"未知工具: {name}")
 
 
@@ -1252,9 +1463,9 @@ def handle_mcp_message(
                 _NOTIFIED_MCP_ACTORS.add(actor_key)
                 notice_text = (
                     f"[系统通知] ClusterPilot MCP 工具已更新至 v{MCP_TOOLS_VERSION}："
-                    "1) 新增 upload_remote_file 工具，支持通过 MCP 直接上传文本或 base64 文件到客机指定路径（与 Web 端「上传」按钮同步）；"
-                    "2) Colab 显卡/TPU 列表支持动态同步并缓存，create_task 放宽 colab_accelerator 静态枚举限制；"
-                    "3) 全部 27 个工具均带标准 MCP ToolAnnotations 权限分类（只读 / 编辑 / 高风险删停）；"
+                    "1) 新增个人大模型接入与代理转发功能（list_llm_providers / list_llm_keys / create_llm_key / update_llm_key / delete_llm_key / test_llm_key），"
+                    "支持预置主流厂商与自定义链接、同厂商多 Key、严格按用户隔离不共享，并复用平台代理向客机提供 /llm/v1 转发网关；"
+                    "2) 全部 33 个工具均带标准 MCP ToolAnnotations 权限分类（只读 / 编辑 / 高风险删停）；"
                     "请刷新 MCP 工具列表以加载最新定义。"
                 )
                 if isinstance(data, dict):

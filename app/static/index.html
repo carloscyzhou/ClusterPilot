@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261218f" />
+  <link rel="stylesheet" href="static/styles.css?v=20261218g" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -81,6 +81,10 @@
       <button class="nav-btn" data-view="occupancy">
         <svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
         <span class="nav-label">空闲占用</span>
+      </button>
+      <button class="nav-btn" data-view="llm">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M12 2a4 4 0 0 1 4 4v2h2a3 3 0 0 1 3 3v4a3 3 0 0 1-3 3h-2v2a4 4 0 0 1-8 0v-2H6a3 3 0 0 1-3-3v-4a3 3 0 0 1 3-3h2V6a4 4 0 0 1 4-4z"/><circle cx="9.5" cy="13" r="1"/><circle cx="14.5" cy="13" r="1"/></svg>
+        <span class="nav-label">大模型接入</span>
       </button>
       <button class="nav-btn" data-view="mcp">
         <svg class="nav-icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
@@ -320,6 +324,70 @@
         <div class="card-title">各客机独立占用配置与控制</div>
       </div>
       <div class="occ-grid" id="occupancyServersGrid"></div>
+    </section>
+
+    <!-- 4.5 LLM Gateway & Personal Keys -->
+    <section id="view-llm" class="view">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">大模型接入</h1>
+        </div>
+        <div class="header-actions">
+          <input type="text" id="llmSearchInput" placeholder="搜索名称 / 厂商 / 模型..." style="width:210px;" oninput="renderLlmKeysTable()" />
+          <button type="button" class="btn" onclick="openProxyModal()">代理管理</button>
+          <button type="button" class="btn btn-primary" onclick="openLlmKeyModal()">+ 添加模型密钥</button>
+        </div>
+      </div>
+
+      <div class="card llm-gateway-card">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div class="card-title">平台转发网关</div>
+          <span class="badge badge-info">个人私有 · 不可共享</span>
+        </div>
+        <div class="llm-gateway-grid">
+          <div class="llm-gateway-item">
+            <label>OpenAI 兼容转发地址</label>
+            <div class="llm-copy-input">
+              <input type="text" id="llmRelayOpenAiUrl" readonly class="mono" />
+              <button type="button" class="btn btn-xs" onclick="copyLlmInput('llmRelayOpenAiUrl')">复制</button>
+            </div>
+          </div>
+          <div class="llm-gateway-item">
+            <label>Anthropic / 原生转发地址</label>
+            <div class="llm-copy-input">
+              <input type="text" id="llmRelayRootUrl" readonly class="mono" />
+              <button type="button" class="btn btn-xs" onclick="copyLlmInput('llmRelayRootUrl')">复制</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header" style="flex-wrap:wrap;gap:10px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <div class="card-title">我的模型密钥</div>
+            <span class="collapse-summary mono" id="llmKeysCount">0 条</span>
+          </div>
+          <div class="filter-bar" id="llmProviderFilterBar" style="margin-bottom:0;"></div>
+        </div>
+        <div class="table-wrap llm-keys-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>名称 / 厂商</th>
+                <th>接口地址 / 默认模型</th>
+                <th>网络代理</th>
+                <th>上游密钥 / 转发令牌</th>
+                <th>状态 / 调用</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="llmKeysBody">
+              <tr><td colspan="6" class="empty-state"><span class="loading-inline"><span class="spinner"></span> 正在加载模型密钥...</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <!-- 5. MCP & Personal Keys -->
@@ -1360,6 +1428,118 @@
     </div>
   </div>
 
+  <!-- Modal: Add / Edit LLM Key -->
+  <div class="modal-backdrop" id="llmKeyModal">
+    <div class="modal modal-lg" style="max-width:660px;">
+      <form id="llmKeyForm" onsubmit="submitLlmKeyForm(event)" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="modal-header">
+          <div class="modal-title" id="llmKeyModalTitle">添加模型密钥</div>
+          <div class="action-row" style="gap:10px;">
+            <label class="switch" style="font-size:12px;margin:0;">
+              <input type="checkbox" id="llmIsActive" checked />
+              <span class="switch-track"></span>
+              <span>启用转发</span>
+            </label>
+            <button type="submit" class="btn btn-sm btn-primary" id="llmKeySaveBtn">保存</button>
+            <button type="button" class="modal-close" onclick="closeModal('llmKeyModal')" title="关闭">&times;</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="llmKeyId" />
+          <input type="hidden" id="llmProviderId" value="openai" />
+
+          <div class="form-group">
+            <label>选择模型厂商</label>
+            <div class="llm-provider-grid" id="llmProviderGrid"></div>
+          </div>
+
+          <div class="form-grid">
+            <div class="form-group">
+              <label>配置名称 *</label>
+              <input type="text" id="llmKeyName" required maxlength="120" placeholder="例如 OpenAI-主力" />
+            </div>
+            <div class="form-group">
+              <label>协议格式</label>
+              <select id="llmApiFormat">
+                <option value="openai">OpenAI 兼容</option>
+                <option value="anthropic">Anthropic Messages</option>
+                <option value="gemini">Google Gemini 原生</option>
+                <option value="custom">自定义 Bearer</option>
+              </select>
+            </div>
+            <div class="form-group full">
+              <label>接口地址 Base URL *</label>
+              <input type="url" id="llmBaseUrl" required class="mono" placeholder="https://api.openai.com/v1" />
+            </div>
+            <div class="form-group full">
+              <label>上游 API Key <span id="llmApiKeyHint">*</span></label>
+              <div class="llm-copy-input">
+                <input type="password" id="llmApiKey" autocomplete="new-password" class="mono" placeholder="sk-..." />
+                <button type="button" class="btn btn-xs" id="llmApiKeyToggleBtn" onclick="toggleLlmKeyVisibility()">显示</button>
+              </div>
+            </div>
+            <div class="form-group">
+              <label>默认模型</label>
+              <input type="text" id="llmDefaultModel" class="mono" placeholder="如 gpt-4o-mini / deepseek-chat" />
+            </div>
+            <div class="form-group">
+              <label>网络代理</label>
+              <div class="proxy-select-row">
+                <select id="llmProxyId" style="flex:1;min-width:0;"></select>
+                <button type="button" class="btn btn-sm" onclick="openProxyModal()">管理</button>
+              </div>
+            </div>
+            <div class="form-group full" style="margin-bottom:0;">
+              <label>备注</label>
+              <input type="text" id="llmNotes" maxlength="1000" placeholder="可选备注，例如用途或配额说明" />
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: LLM Guest Usage & Relay Snippet -->
+  <div class="modal-backdrop" id="llmUsageModal">
+    <div class="modal modal-lg" style="max-width:660px;">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title" id="llmUsageTitle">客机接入示例</div>
+          <div id="llmUsageSub" class="mono" style="font-size:12px;color:var(--text-muted);margin-top:2px;"></div>
+        </div>
+        <div class="action-row">
+          <button type="button" class="btn btn-xs" onclick="rotateLlmRelayToken()">重置转发令牌</button>
+          <button type="button" class="btn btn-xs btn-primary" onclick="copyLlmUsageSnippet()">复制代码</button>
+          <button type="button" class="modal-close" onclick="closeModal('llmUsageModal')" title="关闭">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>平台转发 Base URL</label>
+            <div class="llm-copy-input">
+              <input type="text" id="llmUsageBaseUrl" readonly class="mono" />
+              <button type="button" class="btn btn-xs" onclick="copyLlmInput('llmUsageBaseUrl')">复制</button>
+            </div>
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>平台转发令牌</label>
+            <div class="llm-copy-input">
+              <input type="text" id="llmUsageToken" readonly class="mono" />
+              <button type="button" class="btn btn-xs" onclick="copyLlmInput('llmUsageToken')">复制</button>
+            </div>
+          </div>
+        </div>
+        <div class="seg-control" style="margin-bottom:12px;">
+          <button type="button" class="seg-btn active" id="llmTabEnv" onclick="setLlmUsageTab('env')">环境变量</button>
+          <button type="button" class="seg-btn" id="llmTabPython" onclick="setLlmUsageTab('python')">Python SDK</button>
+          <button type="button" class="seg-btn" id="llmTabCurl" onclick="setLlmUsageTab('curl')">cURL</button>
+        </div>
+        <pre class="code-block" id="llmUsageCode" style="min-height:170px;margin:0;"></pre>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Unified Dangerous Action Confirmation -->
   <div class="modal-backdrop" id="confirmModal">
     <div class="modal">
@@ -1380,6 +1560,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261218f"></script>
+  <script src="static/app.js?v=20261218g"></script>
 </body>
 </html>

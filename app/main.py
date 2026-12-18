@@ -24,9 +24,18 @@ from app.auth import (
     require_admin,
 )
 from app.config import BASE_PATH, MONITOR_INTERVAL, SCHEDULER_INTERVAL, UPLOAD_DIR, ensure_dirs
+from app.llm_gateway import (
+    list_llm_providers,
+    normalize_base_url,
+    proxy_llm_request,
+    resolve_provider_defaults,
+    test_llm_connection,
+)
 from app.mcp_server import _cluster_summary_data, router as mcp_router
 from app.models import (
     ChangePasswordRequest,
+    LlmKeyCreate,
+    LlmKeyUpdate,
     LoginRequest,
     McpKeyCreateRequest,
     McpKeyUpdateRequest,
@@ -2247,6 +2256,163 @@ async def test_smtp_settings_api(
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"发送测试邮件失败: {exc}")
+
+
+# ---------------- LLM Provider Keys & Relay Gateway ----------------
+
+@api_router.get("/api/llm/providers")
+def list_llm_providers_api(
+    request: Request,
+    _user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    origin = str(request.base_url).rstrip("/")
+    relay_root = f"{origin}{BASE_PATH}/llm"
+    return {
+        "providers": list_llm_providers(),
+        "relay_root_url": relay_root,
+        "relay_openai_base_url": f"{relay_root}/v1",
+    }
+
+
+@api_router.get("/api/llm/keys")
+def list_llm_keys_api(user: Dict[str, Any] = Depends(get_current_user)) -> List[Dict[str, Any]]:
+    return db.list_llm_keys(int(user["id"]), include_relay_token=True)
+
+
+@api_router.post("/api/llm/keys")
+def create_llm_key_api(
+    payload: LlmKeyCreate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    try:
+        resolved = resolve_provider_defaults(
+            provider=payload.provider,
+            base_url=payload.base_url,
+            api_format=payload.api_format,
+            default_model=payload.default_model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if payload.proxy_id is not None:
+        if not db.get_proxy(int(payload.proxy_id)):
+            raise HTTPException(status_code=400, detail="所选代理配置不存在")
+
+    data = {
+        "provider": resolved["provider"],
+        "name": payload.name,
+        "base_url": resolved["base_url"],
+        "api_format": resolved["api_format"],
+        "api_key": payload.api_key,
+        "default_model": resolved["default_model"],
+        "proxy_id": payload.proxy_id,
+        "is_active": payload.is_active,
+        "notes": payload.notes,
+    }
+    try:
+        created = db.create_llm_key(int(user["id"]), data)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail=f"名称 '{payload.name}' 已存在，请使用其他名称")
+
+    audit_web(
+        user,
+        "llm_key.create",
+        target_type="llm_key",
+        target_id=created["id"],
+        target_name=created["name"],
+        detail=f"provider={created['provider']} proxy={created.get('proxy_name') or 'direct'}",
+        request=request,
+    )
+    return created
+
+
+@api_router.put("/api/llm/keys/{key_id}")
+@api_router.post("/api/llm/keys/{key_id}/update")
+def update_llm_key_api(
+    key_id: int,
+    payload: LlmKeyUpdate,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_llm_key(key_id, int(user["id"]), include_secrets=False, include_relay_token=True)
+    if not existing:
+        raise HTTPException(status_code=404, detail="模型密钥不存在或无权访问")
+
+    updates = payload.model_dump(exclude_unset=True)
+    if "base_url" in updates and updates["base_url"] is not None:
+        try:
+            updates["base_url"] = normalize_base_url(updates["base_url"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not updates["base_url"]:
+            raise HTTPException(status_code=400, detail="接口地址 Base URL 不能为空")
+
+    if "proxy_id" in updates and updates["proxy_id"] is not None and not updates.get("clear_proxy"):
+        if not db.get_proxy(int(updates["proxy_id"])):
+            raise HTTPException(status_code=400, detail="所选代理配置不存在")
+
+    try:
+        updated = db.update_llm_key(key_id, int(user["id"]), updates)
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="该名称与其他模型密钥冲突")
+
+    if not updated:
+        raise HTTPException(status_code=404, detail="模型密钥不存在或无权访问")
+
+    audit_web(
+        user,
+        "llm_key.update",
+        target_type="llm_key",
+        target_id=key_id,
+        target_name=updated["name"],
+        detail=f"fields={','.join(sorted(updates.keys()))}",
+        request=request,
+    )
+    return updated
+
+
+@api_router.delete("/api/llm/keys/{key_id}")
+@api_router.post("/api/llm/keys/{key_id}/delete")
+def delete_llm_key_api(
+    key_id: int,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    existing = db.get_llm_key(key_id, int(user["id"]), include_secrets=False, include_relay_token=False)
+    if not existing:
+        raise HTTPException(status_code=404, detail="模型密钥不存在或无权访问")
+    db.delete_llm_key(key_id, int(user["id"]))
+    audit_web(
+        user,
+        "llm_key.delete",
+        target_type="llm_key",
+        target_id=key_id,
+        target_name=existing["name"],
+        detail=f"provider={existing['provider']}",
+        request=request,
+    )
+    return {"ok": True, "id": key_id}
+
+
+@api_router.post("/api/llm/keys/{key_id}/test")
+async def test_llm_key_api(
+    key_id: int,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    key_rec = db.get_llm_key(key_id, int(user["id"]), include_secrets=True, include_relay_token=False)
+    if not key_rec:
+        raise HTTPException(status_code=404, detail="模型密钥不存在或无权访问")
+    return await test_llm_connection(key_rec)
+
+
+@api_router.api_route(
+    "/llm/{subpath:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    include_in_schema=False,
+)
+async def llm_relay_gateway(subpath: str, request: Request):
+    return await proxy_llm_request(request, subpath)
 
 
 app.include_router(api_router)

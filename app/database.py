@@ -250,6 +250,35 @@ def init_db() -> None:
                 resource_id INTEGER NOT NULL,
                 PRIMARY KEY (group_id, resource_type, resource_id)
             );
+
+            CREATE TABLE IF NOT EXISTS llm_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                api_format TEXT NOT NULL DEFAULT 'openai',
+                api_key_enc TEXT NOT NULL,
+                api_key_masked TEXT NOT NULL DEFAULT '',
+                relay_token_enc TEXT NOT NULL,
+                relay_token_hash TEXT NOT NULL UNIQUE,
+                relay_token_prefix TEXT NOT NULL DEFAULT '',
+                default_model TEXT NOT NULL DEFAULT '',
+                proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                request_count INTEGER NOT NULL DEFAULT 0,
+                last_used_at REAL,
+                last_error TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                UNIQUE(owner_user_id, name)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_llm_keys_owner
+                ON llm_keys(owner_user_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_llm_keys_relay_hash
+                ON llm_keys(relay_token_hash);
             """
         )
 
@@ -1028,6 +1057,7 @@ def delete_proxy(proxy_id: int) -> bool:
     with db_session() as conn:
         conn.execute("UPDATE servers SET proxy_id = NULL, use_proxy = 0 WHERE proxy_id = ?", (proxy_id,))
         conn.execute("UPDATE colab_accounts SET proxy_id = NULL WHERE proxy_id = ?", (proxy_id,))
+        conn.execute("UPDATE llm_keys SET proxy_id = NULL WHERE proxy_id = ?", (proxy_id,))
         cur = conn.execute("DELETE FROM proxies WHERE id = ?", (proxy_id,))
         return cur.rowcount > 0
 
@@ -2023,3 +2053,272 @@ def set_smtp_config(data: Dict[str, Any]) -> Dict[str, Any]:
     }
     set_setting("smtp_config", stored)
     return get_smtp_config(include_password=False)
+
+
+# ---------------- LLM Provider Keys (Strictly Per-User, Non-Shareable) ----------------
+
+def _mask_llm_key(raw_key: str) -> str:
+    s = (raw_key or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return s[:2] + "****"
+    return f"{s[:6]}...{s[-4:]}"
+
+
+def _generate_llm_relay_token() -> tuple[str, str, str, str]:
+    raw = "cp_llm_" + secrets.token_urlsafe(28)
+    return raw, encrypt_secret(raw), hash_token(raw), raw[:14] + "..."
+
+
+def _llm_key_row_to_dict(
+    row: sqlite3.Row,
+    proxies_by_id: Optional[Dict[int, Dict[str, Any]]] = None,
+    include_secrets: bool = False,
+    include_relay_token: bool = True,
+) -> Dict[str, Any]:
+    proxy_id = row["proxy_id"]
+    proxy_name = ""
+    proxy_url = ""
+    proxy_username = ""
+    proxy_password = ""
+    if proxy_id and proxies_by_id and int(proxy_id) in proxies_by_id:
+        px = proxies_by_id[int(proxy_id)]
+        proxy_name = px.get("name", "")
+        proxy_url = px.get("url", "")
+        proxy_username = px.get("username", "")
+        if include_secrets and px.get("password_enc"):
+            proxy_password = decrypt_secret(px["password_enc"])
+
+    data: Dict[str, Any] = {
+        "id": row["id"],
+        "owner_user_id": row["owner_user_id"],
+        "provider": row["provider"],
+        "name": row["name"],
+        "base_url": row["base_url"],
+        "api_format": row["api_format"],
+        "api_key_masked": row["api_key_masked"],
+        "relay_token_prefix": row["relay_token_prefix"],
+        "default_model": row["default_model"],
+        "proxy_id": proxy_id,
+        "proxy_name": proxy_name,
+        "proxy_url": proxy_url,
+        "use_proxy": bool(proxy_id and proxy_url),
+        "is_active": bool(row["is_active"]),
+        "request_count": int(row["request_count"] or 0),
+        "last_used_at": row["last_used_at"],
+        "last_error": row["last_error"] or "",
+        "notes": row["notes"] or "",
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if include_relay_token:
+        data["relay_token"] = decrypt_secret(row["relay_token_enc"]) if row["relay_token_enc"] else ""
+    if include_secrets:
+        data["api_key"] = decrypt_secret(row["api_key_enc"]) if row["api_key_enc"] else ""
+        data["proxy_username"] = proxy_username
+        data["proxy_password"] = proxy_password
+    return data
+
+
+def list_llm_keys(owner_user_id: int, include_relay_token: bool = True) -> List[Dict[str, Any]]:
+    with db_session() as conn:
+        proxies_map = _proxies_map_conn(conn)
+        rows = conn.execute(
+            "SELECT * FROM llm_keys WHERE owner_user_id = ? ORDER BY id DESC",
+            (int(owner_user_id),),
+        ).fetchall()
+        return [
+            _llm_key_row_to_dict(r, proxies_by_id=proxies_map, include_secrets=False, include_relay_token=include_relay_token)
+            for r in rows
+        ]
+
+
+def get_llm_key(
+    key_id: int,
+    owner_user_id: int,
+    include_secrets: bool = False,
+    include_relay_token: bool = True,
+) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        proxies_map = _proxies_map_conn(conn)
+        row = conn.execute(
+            "SELECT * FROM llm_keys WHERE id = ? AND owner_user_id = ?",
+            (int(key_id), int(owner_user_id)),
+        ).fetchone()
+        if not row:
+            return None
+        return _llm_key_row_to_dict(
+            row,
+            proxies_by_id=proxies_map,
+            include_secrets=include_secrets,
+            include_relay_token=include_relay_token,
+        )
+
+
+def create_llm_key(owner_user_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    now = _now()
+    raw_api_key = str(data["api_key"]).strip()
+    api_key_enc = encrypt_secret(raw_api_key)
+    api_key_masked = _mask_llm_key(raw_api_key)
+    _, relay_enc, relay_hash, relay_prefix = _generate_llm_relay_token()
+    proxy_id = data.get("proxy_id")
+    if proxy_id is not None:
+        proxy_id = int(proxy_id)
+
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO llm_keys (
+                owner_user_id, provider, name, base_url, api_format,
+                api_key_enc, api_key_masked,
+                relay_token_enc, relay_token_hash, relay_token_prefix,
+                default_model, proxy_id, is_active, notes, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(owner_user_id),
+                str(data["provider"]).strip().lower(),
+                str(data["name"]).strip(),
+                str(data["base_url"]).strip().rstrip("/"),
+                str(data.get("api_format") or "openai").strip().lower(),
+                api_key_enc,
+                api_key_masked,
+                relay_enc,
+                relay_hash,
+                relay_prefix,
+                str(data.get("default_model") or "").strip(),
+                proxy_id,
+                1 if data.get("is_active", True) else 0,
+                str(data.get("notes") or "").strip(),
+                now,
+                now,
+            ),
+        )
+        proxies_map = _proxies_map_conn(conn)
+        row = conn.execute("SELECT * FROM llm_keys WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _llm_key_row_to_dict(row, proxies_by_id=proxies_map, include_secrets=False, include_relay_token=True)
+
+
+def update_llm_key(key_id: int, owner_user_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields: List[str] = []
+    values: List[Any] = []
+    for col in ("provider", "name", "base_url", "api_format", "default_model", "notes"):
+        if col in updates and updates[col] is not None:
+            val = str(updates[col]).strip()
+            if col == "base_url":
+                val = val.rstrip("/")
+            elif col in ("provider", "api_format"):
+                val = val.lower()
+            fields.append(f"{col} = ?")
+            values.append(val)
+
+    if updates.get("api_key"):
+        raw_api_key = str(updates["api_key"]).strip()
+        if raw_api_key:
+            fields.append("api_key_enc = ?")
+            values.append(encrypt_secret(raw_api_key))
+            fields.append("api_key_masked = ?")
+            values.append(_mask_llm_key(raw_api_key))
+
+    if updates.get("clear_proxy"):
+        fields.append("proxy_id = NULL")
+    elif "proxy_id" in updates:
+        pid = updates["proxy_id"]
+        if pid is None:
+            fields.append("proxy_id = NULL")
+        else:
+            fields.append("proxy_id = ?")
+            values.append(int(pid))
+
+    if "is_active" in updates and updates["is_active"] is not None:
+        fields.append("is_active = ?")
+        values.append(1 if updates["is_active"] else 0)
+
+    if updates.get("rotate_relay_token"):
+        _, relay_enc, relay_hash, relay_prefix = _generate_llm_relay_token()
+        fields.append("relay_token_enc = ?")
+        values.append(relay_enc)
+        fields.append("relay_token_hash = ?")
+        values.append(relay_hash)
+        fields.append("relay_token_prefix = ?")
+        values.append(relay_prefix)
+
+    if not fields:
+        return get_llm_key(key_id, owner_user_id)
+
+    fields.append("updated_at = ?")
+    values.append(_now())
+    values.extend([int(key_id), int(owner_user_id)])
+
+    with db_session() as conn:
+        cur = conn.execute(
+            f"UPDATE llm_keys SET {', '.join(fields)} WHERE id = ? AND owner_user_id = ?",
+            values,
+        )
+        if cur.rowcount == 0:
+            return None
+        proxies_map = _proxies_map_conn(conn)
+        row = conn.execute(
+            "SELECT * FROM llm_keys WHERE id = ? AND owner_user_id = ?",
+            (int(key_id), int(owner_user_id)),
+        ).fetchone()
+        return _llm_key_row_to_dict(row, proxies_by_id=proxies_map, include_secrets=False, include_relay_token=True) if row else None
+
+
+def delete_llm_key(key_id: int, owner_user_id: int) -> bool:
+    with db_session() as conn:
+        cur = conn.execute(
+            "DELETE FROM llm_keys WHERE id = ? AND owner_user_id = ?",
+            (int(key_id), int(owner_user_id)),
+        )
+        return cur.rowcount > 0
+
+
+def resolve_llm_key_by_relay_token(raw_token: str) -> Optional[Dict[str, Any]]:
+    tok = (raw_token or "").strip()
+    if not tok:
+        return None
+    th = hash_token(tok)
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT k.*
+            FROM llm_keys k
+            JOIN users u ON u.id = k.owner_user_id
+            WHERE k.relay_token_hash = ? AND k.is_active = 1 AND u.is_active = 1
+            """,
+            (th,),
+        ).fetchone()
+        if not row:
+            return None
+        proxies_map = _proxies_map_conn(conn)
+        return _llm_key_row_to_dict(
+            row,
+            proxies_by_id=proxies_map,
+            include_secrets=True,
+            include_relay_token=False,
+        )
+
+
+def touch_llm_key_usage(key_id: int, error: str = "") -> None:
+    with db_session() as conn:
+        conn.execute(
+            """
+            UPDATE llm_keys
+            SET request_count = request_count + 1,
+                last_used_at = ?,
+                last_error = ?
+            WHERE id = ?
+            """,
+            (_now(), (error or "")[:500], int(key_id)),
+        )
+
+
+def touch_llm_key_test(key_id: int, error: str = "") -> None:
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE llm_keys SET last_error = ?, updated_at = ? WHERE id = ?",
+            ((error or "")[:500], _now(), int(key_id)),
+        )
