@@ -2456,6 +2456,8 @@ function renderSearchSelect(containerId, cfg) {
     : `<div class="ss-empty">无匹配项</div>`;
 
   const wasOpen = wrap.classList.contains("open");
+  const prevList = wasOpen ? wrap.querySelector(".ss-list") : null;
+  const prevScrollTop = prevList ? prevList.scrollTop : 0;
   wrap.innerHTML = `
     <button type="button" class="ss-trigger" onclick="event.stopPropagation();ssToggleOpen('${containerId}')">
       ${triggerInner}${caretSvg}
@@ -2466,11 +2468,34 @@ function renderSearchSelect(containerId, cfg) {
     </div>`;
   if (wasOpen) {
     wrap.classList.add("open");
+    ssPositionDropdown(wrap);
+    const newList = wrap.querySelector(".ss-list");
+    if (newList && prevScrollTop > 0) newList.scrollTop = prevScrollTop;
     const inp = wrap.querySelector(".ss-search");
     if (inp) {
       inp.focus();
       inp.setSelectionRange(inp.value.length, inp.value.length);
     }
+  }
+}
+
+function ssPositionDropdown(wrap) {
+  if (!wrap) return;
+  const trigger = wrap.querySelector(".ss-trigger");
+  const dd = wrap.querySelector(".ss-dropdown");
+  if (!trigger || !dd) return;
+  const r = trigger.getBoundingClientRect();
+  const ddW = Math.max(r.width, 195);
+  const left = Math.min(r.left, Math.max(8, window.innerWidth - ddW - 8));
+  dd.style.width = `${ddW}px`;
+  dd.style.left = `${left}px`;
+  const spaceBelow = window.innerHeight - r.bottom;
+  if (spaceBelow < 230 && r.top > 230) {
+    dd.style.top = "auto";
+    dd.style.bottom = `${window.innerHeight - r.top + 4}px`;
+  } else {
+    dd.style.bottom = "auto";
+    dd.style.top = `${r.bottom + 4}px`;
   }
 }
 
@@ -2481,23 +2506,7 @@ function ssToggleOpen(containerId) {
   document.querySelectorAll(".ss-wrap.open").forEach((el) => el.classList.remove("open"));
   if (opening) {
     wrap.classList.add("open");
-    const trigger = wrap.querySelector(".ss-trigger");
-    const dd = wrap.querySelector(".ss-dropdown");
-    if (trigger && dd) {
-      const r = trigger.getBoundingClientRect();
-      const ddW = Math.max(r.width, 195);
-      const left = Math.min(r.left, Math.max(8, window.innerWidth - ddW - 8));
-      dd.style.width = `${ddW}px`;
-      dd.style.left = `${left}px`;
-      const spaceBelow = window.innerHeight - r.bottom;
-      if (spaceBelow < 230 && r.top > 230) {
-        dd.style.top = "auto";
-        dd.style.bottom = `${window.innerHeight - r.top + 4}px`;
-      } else {
-        dd.style.bottom = "auto";
-        dd.style.top = `${r.bottom + 4}px`;
-      }
-    }
+    ssPositionDropdown(wrap);
     const inp = wrap.querySelector(".ss-search");
     if (inp) inp.focus();
   }
