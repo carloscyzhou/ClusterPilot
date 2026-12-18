@@ -704,6 +704,119 @@ tr:hover td { background: rgba(255, 255, 255, 0.025); }
   flex-shrink: 0;
 }
 
+/* Server File Upload Modal */
+.upload-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 22px 16px;
+  border-radius: 10px;
+  border: 1.5px dashed #2b3b5a;
+  background: #090e18;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+  text-align: center;
+}
+.upload-dropzone:hover,
+.upload-dropzone.dragover {
+  border-color: var(--primary);
+  background: rgba(59, 130, 246, 0.08);
+}
+.upload-dropzone-icon {
+  width: 26px;
+  height: 26px;
+  color: #60a5fa;
+}
+.upload-dropzone-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.upload-dropzone-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.upload-file-list {
+  margin-top: 10px;
+  height: 112px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #0a101d;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.upload-file-empty {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.upload-file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.55);
+  font-size: 12px;
+}
+.upload-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  flex: 1;
+  min-width: 0;
+}
+.upload-file-size {
+  color: var(--text-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.upload-file-rm {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+.upload-file-rm:hover {
+  color: #f87171;
+}
+.upload-progress-wrap {
+  margin-top: 12px;
+  min-height: 30px;
+}
+.upload-progress-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: #162033;
+  overflow: hidden;
+}
+.upload-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #3b82f6, #38bdf8);
+  transition: width 0.15s ease;
+}
+.upload-status-text {
+  margin-top: 6px;
+  font-size: 12px;
+  min-height: 18px;
+  color: var(--text-muted);
+}
+
 /* Fixed-layout Tables (zero column/row jitter on online/offline or data changes) */
 #view-servers table,
 #view-tasks table,

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>ClusterPilot - 多服务器训练任务管理控制台</title>
-  <link rel="stylesheet" href="static/styles.css?v=20261218d" />
+  <link rel="stylesheet" href="static/styles.css?v=20261218e" />
   <script>
     if (!localStorage.getItem("cp_token")) {
       document.documentElement.classList.add("needs-auth");
@@ -571,6 +571,7 @@
         </div>
         <div class="action-row">
           <button class="btn btn-sm" id="detailHistoryTasksBtn">历史任务</button>
+          <button class="btn btn-sm" id="detailUploadBtn">上传文件</button>
           <button class="btn btn-sm btn-primary" id="detailSshBtn">打开 SSH 终端</button>
           <button class="modal-close" onclick="closeServerDetail()" title="关闭">&times;</button>
         </div>
@@ -1276,7 +1277,7 @@
 
   <!-- Modal: Upload Files to Server -->
   <div class="modal-backdrop" id="serverUploadModal">
-    <div class="modal" style="max-width:520px;">
+    <div class="modal" style="max-width:540px;">
       <form onsubmit="submitServerUpload(event)" style="display:flex;flex-direction:column;min-height:0;flex:1;">
         <div class="modal-header">
           <div class="modal-title" id="serverUploadTitle">上传文件到客机</div>
@@ -1290,14 +1291,35 @@
           <input type="hidden" id="serverUploadId" />
           <div class="form-group">
             <label for="serverUploadDir">目标目录</label>
-            <input type="text" id="serverUploadDir" class="mono" placeholder="~/clusterpilot_tasks" />
+            <input type="text" id="serverUploadDir" class="mono" spellcheck="false" autocomplete="off" placeholder="~/clusterpilot_tasks" />
           </div>
-          <div class="form-group" style="margin-top:12px;">
-            <label for="serverUploadFiles">选择文件</label>
-            <input type="file" id="serverUploadFiles" multiple onchange="updateServerUploadSelection()" />
-            <div id="serverUploadSelectionInfo" style="margin-top:6px;font-size:12px;color:var(--text-muted);min-height:18px;"></div>
+          <div class="form-group" style="margin-top:14px;">
+            <label>选择文件</label>
+            <input type="file" id="serverUploadFiles" multiple hidden onchange="handleServerUploadFileInput(this)" />
+            <div
+              id="serverUploadDropzone"
+              class="upload-dropzone"
+              onclick="document.getElementById('serverUploadFiles').click()"
+              ondragover="handleServerUploadDrag(event, true)"
+              ondragleave="handleServerUploadDrag(event, false)"
+              ondrop="handleServerUploadDrop(event)"
+            >
+              <svg class="upload-dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+              <div class="upload-dropzone-title">点击选择文件或拖拽到此处</div>
+              <div class="upload-dropzone-sub" id="serverUploadSelectionInfo">支持同时上传多个文件</div>
+            </div>
+            <div id="serverUploadFileList" class="upload-file-list"></div>
           </div>
-          <div id="serverUploadStatus" style="margin-top:10px;font-size:12px;min-height:20px;color:var(--text-muted);"></div>
+          <div class="upload-progress-wrap" id="serverUploadProgressWrap">
+            <div class="upload-progress-bar">
+              <div class="upload-progress-fill" id="serverUploadProgressFill"></div>
+            </div>
+            <div id="serverUploadStatus" class="upload-status-text"></div>
+          </div>
         </div>
       </form>
     </div>
@@ -1358,6 +1380,6 @@
   <div class="global-loading-pill" id="globalLoadingPill"><span class="spinner"></span><span id="globalLoadingText">处理中...</span></div>
   <div class="hover-tooltip" id="hoverTooltip"></div>
   <div class="toast-container" id="toastContainer"></div>
-  <script src="static/app.js?v=20261218d"></script>
+  <script src="static/app.js?v=20261218e"></script>
 </body>
 </html>

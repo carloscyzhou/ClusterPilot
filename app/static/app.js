@@ -1843,6 +1843,8 @@ async function openServerDetail(serverId) {
   document.getElementById("detailModalTitle").textContent = srv ? `客机详情 - ${srv.name}` : `客机 #${serverId}`;
   document.getElementById("detailModalSub").textContent = srv ? `${srv.username}@${srv.host}:${srv.port}` : "";
   document.getElementById("detailSshBtn").onclick = () => openWebSsh(serverId);
+  const upBtn = document.getElementById("detailUploadBtn");
+  if (upBtn) upBtn.onclick = () => openServerUploadModal(serverId);
   const histBtn = document.getElementById("detailHistoryTasksBtn");
   if (histBtn) histBtn.onclick = () => openServerHistoryTasks(serverId);
   document.getElementById("detailCharts").innerHTML = `<div style="color:var(--text-muted);font-size:13px;">正在拉取实时曲线与进程...</div>`;
@@ -3695,7 +3697,6 @@ function renderServersTable() {
               : ""}
             <button class="btn btn-xs btn-primary" onclick="openServerDetail(${s.id})">详情</button>
             <button class="btn btn-xs" onclick="openWebSsh(${s.id})">SSH</button>
-            <button class="btn btn-xs" onclick="openServerUploadModal(${s.id})">上传</button>
             <button class="btn btn-xs" onclick="testServer(${s.id})">测试</button>
             ${canManage ? `<button class="btn btn-xs" onclick="openServerModal(${s.id})">编辑</button><button class="btn btn-xs btn-danger" onclick="deleteServer(${s.id}, '${esc(s.name)}')">删除</button>` : ""}
           </div>
@@ -5466,58 +5467,117 @@ function populateTaskColabAccounts(selectedId = "") {
   populateTaskColabAccelerators();
 }
 
+function _formatBytesShort(bytes) {
+  const b = Number(bytes || 0);
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
+
 function openServerUploadModal(serverId, ev) {
   if (ev) ev.stopPropagation();
   const srv = (state.servers || []).find((s) => s.id === serverId);
   if (!srv) return;
+  state.serverUploadFiles = [];
   document.getElementById("serverUploadId").value = String(srv.id);
   document.getElementById("serverUploadTitle").textContent = `上传文件 - ${srv.name}`;
   document.getElementById("serverUploadDir").value = srv.work_dir || "~/clusterpilot_tasks";
   const fileInput = document.getElementById("serverUploadFiles");
   if (fileInput) fileInput.value = "";
-  document.getElementById("serverUploadSelectionInfo").textContent = "支持同时选择多个文件";
+  const fill = document.getElementById("serverUploadProgressFill");
+  if (fill) fill.style.width = "0%";
   const statusEl = document.getElementById("serverUploadStatus");
   statusEl.textContent = "";
   statusEl.style.color = "var(--text-muted)";
   const btn = document.getElementById("serverUploadSubmitBtn");
   btn.disabled = false;
   btn.textContent = "开始上传";
+  renderServerUploadFileList();
   openModal("serverUploadModal");
 }
 
-function updateServerUploadSelection() {
-  const fileInput = document.getElementById("serverUploadFiles");
+function _appendServerUploadFiles(fileList) {
+  const incoming = Array.from(fileList || []);
+  if (!incoming.length) return;
+  if (!Array.isArray(state.serverUploadFiles)) state.serverUploadFiles = [];
+  for (const f of incoming) {
+    const dup = state.serverUploadFiles.find((x) => x.name === f.name && x.size === f.size);
+    if (!dup) state.serverUploadFiles.push(f);
+  }
+  renderServerUploadFileList();
+}
+
+function handleServerUploadFileInput(input) {
+  _appendServerUploadFiles(input && input.files);
+  if (input) input.value = "";
+}
+
+function handleServerUploadDrag(ev, active) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const dz = document.getElementById("serverUploadDropzone");
+  if (dz) dz.classList.toggle("dragover", !!active);
+}
+
+function handleServerUploadDrop(ev) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const dz = document.getElementById("serverUploadDropzone");
+  if (dz) dz.classList.remove("dragover");
+  if (ev.dataTransfer && ev.dataTransfer.files) {
+    _appendServerUploadFiles(ev.dataTransfer.files);
+  }
+}
+
+function removeServerUploadFile(idx) {
+  if (!Array.isArray(state.serverUploadFiles)) return;
+  state.serverUploadFiles.splice(idx, 1);
+  renderServerUploadFileList();
+}
+
+function renderServerUploadFileList() {
+  const files = state.serverUploadFiles || [];
   const infoEl = document.getElementById("serverUploadSelectionInfo");
-  const files = fileInput && fileInput.files ? Array.from(fileInput.files) : [];
+  const listEl = document.getElementById("serverUploadFileList");
   if (!files.length) {
-    infoEl.textContent = "支持同时选择多个文件";
+    if (infoEl) infoEl.textContent = "支持同时上传多个文件";
+    if (listEl) listEl.innerHTML = `<div class="upload-file-empty">暂未选择文件</div>`;
     return;
   }
   const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
-  const sizeStr = totalBytes >= 1024 * 1024
-    ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`
-    : totalBytes >= 1024
-      ? `${(totalBytes / 1024).toFixed(1)} KB`
-      : `${totalBytes} B`;
-  infoEl.textContent = `已选 ${files.length} 个文件，共 ${sizeStr}`;
+  if (infoEl) infoEl.textContent = `已选 ${files.length} 个文件，共 ${_formatBytesShort(totalBytes)}`;
+  if (listEl) {
+    listEl.innerHTML = files
+      .map(
+        (f, i) => `
+      <div class="upload-file-item">
+        <span class="upload-file-name mono" title="${esc(f.name)}">${esc(f.name)}</span>
+        <span class="upload-file-size mono">${_formatBytesShort(f.size)}</span>
+        <button type="button" class="upload-file-rm" onclick="removeServerUploadFile(${i})" title="移除">&times;</button>
+      </div>`
+      )
+      .join("");
+  }
 }
 
 async function submitServerUpload(ev) {
   ev.preventDefault();
   const serverId = Number(document.getElementById("serverUploadId").value);
   const remoteDir = (document.getElementById("serverUploadDir").value || "").trim();
-  const fileInput = document.getElementById("serverUploadFiles");
-  const files = fileInput && fileInput.files ? Array.from(fileInput.files) : [];
+  const files = state.serverUploadFiles || [];
   if (!files.length) {
     toast("请先选择要上传的文件", "error");
     return;
   }
   const btn = document.getElementById("serverUploadSubmitBtn");
   const statusEl = document.getElementById("serverUploadStatus");
+  const fill = document.getElementById("serverUploadProgressFill");
   btn.disabled = true;
   btn.textContent = "上传中...";
   statusEl.style.color = "#93c5fd";
   statusEl.textContent = "正在传输到平台...";
+  if (fill) fill.style.width = "5%";
 
   const fd = new FormData();
   fd.append("remote_dir", remoteDir);
@@ -5534,6 +5594,7 @@ async function submitServerUpload(ev) {
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
           const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+          if (fill) fill.style.width = `${Math.max(5, Math.round(pct * 0.85))}%`;
           statusEl.textContent = pct < 100 ? `正在上传 ${pct}%...` : "已传至平台，正在写入客机...";
         }
       };
@@ -5549,12 +5610,14 @@ async function submitServerUpload(ev) {
       xhr.onerror = () => reject(new Error("网络错误"));
       xhr.send(fd);
     });
+    if (fill) fill.style.width = "100%";
     const cnt = (res.files || []).length;
     statusEl.style.color = "#34d399";
     statusEl.textContent = `已上传 ${cnt} 个文件至 ${res.remote_dir || remoteDir}`;
     toast(`已上传 ${cnt} 个文件到客机`, "success");
     closeModal("serverUploadModal");
   } catch (err) {
+    if (fill) fill.style.width = "0%";
     statusEl.style.color = "#f87171";
     statusEl.textContent = `上传失败: ${err.message}`;
     toast(`上传失败: ${err.message}`, "error");
