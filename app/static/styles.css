@@ -1907,7 +1907,7 @@ td.empty-state {
 .form-group { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
 .form-group.full { grid-column: 1 / -1; }
 label { font-size: 12px; color: var(--text-muted); font-weight: 500; }
-input[type="text"], input[type="password"], input[type="number"], input[type="datetime-local"], select, textarea {
+input[type="text"], input[type="password"], input[type="number"], input[type="url"], input[type="email"], input[type="datetime-local"], select, textarea {
   background: #0d121d;
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -3007,6 +3007,8 @@ html.needs-auth .auth-overlay {
   input[type="text"],
   input[type="password"],
   input[type="number"],
+  input[type="url"],
+  input[type="email"],
   input[type="datetime-local"],
   select,
   textarea,
