@@ -681,6 +681,56 @@ def list_mcp_keys(user_id: Optional[int] = None) -> List[Dict[str, Any]]:
         return out
 
 
+def update_mcp_key(
+    key_id: int,
+    user_id: Optional[int] = None,
+    name: Optional[str] = None,
+    expires_at: Optional[float] = None,
+    update_expires_at: bool = False,
+) -> Optional[Dict[str, Any]]:
+    with db_session() as conn:
+        if user_id is not None:
+            existing = conn.execute(
+                "SELECT id FROM mcp_keys WHERE id = ? AND user_id = ?",
+                (key_id, user_id),
+            ).fetchone()
+        else:
+            existing = conn.execute(
+                "SELECT id FROM mcp_keys WHERE id = ?",
+                (key_id,),
+            ).fetchone()
+        if not existing:
+            return None
+
+        sets = []
+        vals: List[Any] = []
+        if name is not None:
+            sets.append("name = ?")
+            vals.append(name)
+        if update_expires_at:
+            sets.append("expires_at = ?")
+            vals.append(expires_at)
+        if sets:
+            vals.append(key_id)
+            conn.execute(f"UPDATE mcp_keys SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+
+        row = conn.execute(
+            """
+            SELECT k.id, k.user_id, u.username, k.name, k.key_prefix, k.is_active,
+                   k.created_at, k.last_used_at, k.expires_at
+            FROM mcp_keys k
+            JOIN users u ON u.id = k.user_id
+            WHERE k.id = ?
+            """,
+            (key_id,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["is_active"] = bool(d["is_active"])
+        return d
+
+
 def delete_mcp_key(key_id: int, user_id: Optional[int] = None) -> bool:
     with db_session() as conn:
         if user_id is not None:

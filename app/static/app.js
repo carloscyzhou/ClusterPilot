@@ -388,6 +388,9 @@ function closeModal(id) {
       clearInterval(state.bootstrapLogTimer);
       state.bootstrapLogTimer = null;
     }
+    state.logLivePaused = false;
+    state.logLivePullFn = null;
+    setLogLiveIndicator(false, false);
   }
 }
 
@@ -2117,21 +2120,104 @@ async function loadMcpKeys() {
       tbody.innerHTML = `<tr><td colspan="6" class="empty-state">您尚未创建个人 MCP Key，点击右上角「+ 生成个人 Key」</td></tr>`;
       return;
     }
+    const nowSec = Date.now() / 1000;
     tbody.innerHTML = state.mcpKeys
-      .map(
-        (k) => `
+      .map((k) => {
+        const isExpired = k.expires_at && Number(k.expires_at) < nowSec;
+        const expiryHtml = k.expires_at
+          ? `<span style="${isExpired ? "color:#f87171;" : ""}">${esc(fmtTime(k.expires_at))}${isExpired ? " 已过期" : ""}</span>`
+          : "永久";
+        return `
       <tr>
-        <td style="font-weight:600;">${esc(k.name)}</td>
+        <td style="font-weight:600;" title="${esc(k.name)}">${esc(k.name)}</td>
         <td class="mono">${esc(k.key_prefix)}</td>
         <td class="mono">${esc(fmtTime(k.created_at))}</td>
         <td class="mono">${esc(fmtTime(k.last_used_at))}</td>
-        <td class="mono">${k.expires_at ? esc(fmtTime(k.expires_at)) : "永久"}</td>
-        <td><button class="btn btn-xs btn-danger" onclick="deleteMcpKey(${k.id}, '${esc(k.name)}')">吊销</button></td>
-      </tr>`
-      )
+        <td class="mono">${expiryHtml}</td>
+        <td>
+          <div class="action-row">
+            <button class="btn btn-xs" onclick="openEditMcpKeyModal(${k.id})">编辑</button>
+            <button class="btn btn-xs btn-danger" onclick="deleteMcpKey(${k.id}, '${esc(k.name)}')">吊销</button>
+          </div>
+        </td>
+      </tr>`;
+      })
       .join("");
   } catch (err) {
     toast(`加载 MCP Key 失败: ${err.message}`, "error");
+  }
+}
+
+function openEditMcpKeyModal(id) {
+  const key = (state.mcpKeys || []).find((k) => k.id === id);
+  if (!key) return;
+  document.getElementById("editMcpKeyId").value = String(key.id);
+  document.getElementById("editMcpKeyName").value = key.name || "";
+  document.getElementById("editMcpKeyExpiresAt").value = key.expires_at ? toLocalDatetimeInput(key.expires_at) : "";
+  updateEditMcpKeyHint();
+  openModal("editMcpKeyModal");
+}
+
+function setEditMcpKeyPreset(days) {
+  const inp = document.getElementById("editMcpKeyExpiresAt");
+  if (!days) {
+    inp.value = "";
+  } else {
+    inp.value = toLocalDatetimeInput(Math.floor(Date.now() / 1000) + days * 86400);
+  }
+  updateEditMcpKeyHint();
+}
+
+function updateEditMcpKeyHint() {
+  const val = (document.getElementById("editMcpKeyExpiresAt").value || "").trim();
+  const hint = document.getElementById("editMcpKeyExpiryHint");
+  if (!val) {
+    hint.textContent = "当前设置：永久有效";
+    return;
+  }
+  const ms = new Date(val).getTime();
+  if (!Number.isFinite(ms)) {
+    hint.textContent = "时间格式无效";
+    return;
+  }
+  const ts = Math.floor(ms / 1000);
+  const diffDays = Math.ceil((ts - Date.now() / 1000) / 86400);
+  hint.textContent = diffDays > 0
+    ? `将于 ${fmtTime(ts)} 过期，剩余约 ${diffDays} 天`
+    : `将于 ${fmtTime(ts)} 过期，已早于当前时间`;
+}
+
+async function submitEditMcpKey(ev) {
+  ev.preventDefault();
+  const id = Number(document.getElementById("editMcpKeyId").value);
+  const name = document.getElementById("editMcpKeyName").value.trim();
+  if (!name) {
+    toast("请输入密钥名称", "error");
+    return;
+  }
+  const expStr = (document.getElementById("editMcpKeyExpiresAt").value || "").trim();
+  const payload = { name };
+  if (!expStr) {
+    payload.clear_expiry = true;
+  } else {
+    const ms = new Date(expStr).getTime();
+    if (!Number.isFinite(ms) || ms <= 0) {
+      toast("到期时间格式无效", "error");
+      return;
+    }
+    payload.expires_at = Math.floor(ms / 1000);
+  }
+  try {
+    await api(`/api/mcp-keys/${id}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    closeModal("editMcpKeyModal");
+    await loadMcpKeys();
+    toast("MCP Key 已更新", "success");
+  } catch (err) {
+    toast(`更新失败: ${err.message}`, "error");
   }
 }
 
@@ -2917,18 +3003,22 @@ async function viewBootstrapLogs(serverId, name, ev) {
   document.getElementById("logModalTitle").textContent = `环境配置日志 - ${name}`;
   document.getElementById("logModalMeta").innerHTML = `<div style="font-size:12px;color:var(--text-muted);">正在拉取远程安装日志...</div>`;
   document.getElementById("logModalContent").textContent = "加载中...";
+  state.logLivePaused = false;
+  setLogLiveIndicator(true, true);
   openModal("logModal");
 
   const pull = async () => {
     try {
       const res = await api(`/api/servers/${serverId}/bootstrap/logs?lines=200`);
-      const statusText = res.env_status === "checking" ? "配置中（每 3 秒自动刷新）" : res.env_status === "ready" ? "已就绪" : res.env_status;
+      const isChecking = res.env_status === "checking";
+      const statusText = isChecking ? "配置中" : res.env_status === "ready" ? "已就绪" : res.env_status;
       document.getElementById("logModalMeta").innerHTML =
         `<div style="font-size:12px;display:flex;gap:12px;flex-wrap:wrap;"><span>状态: <strong>${esc(statusText)}</strong></span><span>${esc(res.env_message || "")}</span></div>`;
       const box = document.getElementById("logModalContent");
       box.textContent = res.logs || "(暂无环境安装日志)";
       box.scrollTop = box.scrollHeight;
-      if (res.env_status !== "checking" && state.bootstrapLogTimer) {
+      setLogLiveIndicator(isChecking, !state.logLivePaused);
+      if (!isChecking && state.bootstrapLogTimer) {
         clearInterval(state.bootstrapLogTimer);
         state.bootstrapLogTimer = null;
       }
@@ -2936,10 +3026,11 @@ async function viewBootstrapLogs(serverId, name, ev) {
       document.getElementById("logModalContent").textContent = `获取失败: ${err.message}`;
     }
   };
+  state.logLivePullFn = pull;
   await pull();
   state.bootstrapLogTimer = setInterval(() => {
     if (document.getElementById("logModal").classList.contains("open")) {
-      pull();
+      if (!state.logLivePaused) pull();
     } else if (state.bootstrapLogTimer) {
       clearInterval(state.bootstrapLogTimer);
       state.bootstrapLogTimer = null;
@@ -3065,7 +3156,15 @@ function renderDashboard() {
   for (const srv of onlineServers) {
     const gpus = (srv.last_metrics && srv.last_metrics.gpus) || [];
     gpusTotal += gpus.length;
-    gpusAllocated += Number(srv.allocated_gpus || 0);
+    const rawAlloc = srv.allocated_gpus;
+    const allocCount = Array.isArray(rawAlloc)
+      ? rawAlloc.length
+      : typeof rawAlloc === "string"
+        ? rawAlloc.split(",").filter((x) => x.trim() !== "").length
+        : Number.isFinite(Number(rawAlloc))
+          ? Number(rawAlloc)
+          : 0;
+    gpusAllocated += allocCount;
     for (const g of gpus) {
       totalVramMb += Number(g.mem_total_mb || 0);
       usedVramMb += Number(g.mem_used_mb || 0);
@@ -3078,7 +3177,7 @@ function renderDashboard() {
   const totalVramGb = Math.round(totalVramMb / 1024);
   const usedVramGb = Math.round(usedVramMb / 1024);
   const onlinePct = serversTotal ? Math.round((serversOnline / serversTotal) * 100) : 0;
-  const gpuAllocPct = gpusTotal ? Math.round((gpusAllocated / gpusTotal) * 100) : 0;
+  const gpuAllocPct = gpusTotal ? Math.min(100, Math.round((gpusAllocated / gpusTotal) * 100)) : 0;
   const activeTotal = running + queued + paused;
   const taskRunPct = activeTotal ? Math.round((running / activeTotal) * 100) : 0;
   const colabAccCnt = !hasScope ? Number(s.colab_accounts_total || 0) : scopedColabs.length;
@@ -3941,8 +4040,10 @@ async function occAction(serverId, action) {
 
 async function viewOccLogs(serverId, name) {
   stopLogPollTimer();
+  state.logLivePaused = false;
   document.getElementById("logModalTitle").textContent = `空闲占用程序日志 - ${name}`;
-  document.getElementById("logModalMeta").innerHTML = `<div style="display:flex;gap:10px;align-items:center;font-size:12px;color:#34d399;"><span>● 实时自动跟踪中</span></div>`;
+  document.getElementById("logModalMeta").innerHTML = "";
+  setLogLiveIndicator(true, true);
   const pre = document.getElementById("logModalContent");
   pre.textContent = "加载中...";
   openModal("logModal");
@@ -3957,13 +4058,14 @@ async function viewOccLogs(serverId, name) {
       if (forceBottom) pre.textContent = `获取失败: ${err.message}`;
     }
   };
+  state.logLivePullFn = () => pull(true);
   await pull(true);
   state.logPollTimer = setInterval(() => {
     if (!document.getElementById("logModal").classList.contains("open")) {
       stopLogPollTimer();
       return;
     }
-    pull(false);
+    if (!state.logLivePaused) pull(false);
   }, 2500);
 }
 
@@ -4968,14 +5070,38 @@ async function deleteTask(id, name) {
   }
 }
 
+function setLogLiveIndicator(visible, active) {
+  const btn = document.getElementById("logModalLiveBtn");
+  if (!btn) return;
+  if (!visible) {
+    btn.style.display = "none";
+    return;
+  }
+  btn.style.display = "inline-flex";
+  btn.classList.toggle("paused", !active);
+  btn.innerHTML = active
+    ? `<span class="log-live-dot"></span><span>实时跟踪中</span>`
+    : `<span class="log-live-dot"></span><span>已暂停跟踪</span>`;
+  btn.title = active ? "点击暂停实时刷新" : "点击恢复实时刷新";
+}
+
+function toggleLogLiveFollow() {
+  state.logLivePaused = !state.logLivePaused;
+  setLogLiveIndicator(true, !state.logLivePaused);
+  if (!state.logLivePaused && typeof state.logLivePullFn === "function") {
+    state.logLivePullFn();
+  }
+}
+
 async function openTaskLogs(taskId) {
   stopLogPollTimer();
+  state.logLivePaused = false;
   const pre = document.getElementById("logModalContent");
   const renderMeta = () => {
     const t = state.tasks.find((x) => x.id === taskId);
     document.getElementById("logModalTitle").textContent = t ? `任务输出与日志 - #${t.id} ${t.name}` : `任务 #${taskId}`;
     const ru = (t && t.resource_usage) || {};
-    const isLive = t && ["running", "paused", "uploading", "queued"].includes(t.status);
+    const isLive = Boolean(t && ["running", "paused", "uploading", "queued"].includes(t.status));
     document.getElementById("logModalMeta").innerHTML = t
       ? `<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;">
           ${badgeHtml(t.status)}
@@ -4985,9 +5111,9 @@ async function openTaskLogs(taskId) {
           ${t.remote_dir ? `<span>输出目录: <strong class="mono">${esc(t.remote_dir)}</strong></span>` : ""}
           ${t.exit_code !== null && t.exit_code !== undefined ? `<span>退出码: <strong class="mono">${t.exit_code}</strong></span>` : ""}
           ${["running", "paused"].includes(t.status) ? `<span>CPU: <strong>${ru.cpu_percent ?? 0}%</strong> · 内存: <strong>${ru.rss_mb ?? 0}MB</strong> · 显存: <strong>${ru.gpu_mem_mb ?? 0}MB</strong></span>` : ""}
-          ${isLive ? `<span style="margin-left:auto;color:#34d399;">● 实时跟踪中</span>` : ""}
         </div>`
       : "";
+    setLogLiveIndicator(isLive, !state.logLivePaused);
     return isLive;
   };
 
@@ -5005,6 +5131,7 @@ async function openTaskLogs(taskId) {
       if (forceBottom) pre.textContent = `获取失败: ${err.message}`;
     }
   };
+  state.logLivePullFn = () => pull(true);
 
   const isLiveNow = renderMeta();
   await pull(true);
@@ -5015,7 +5142,9 @@ async function openTaskLogs(taskId) {
         return;
       }
       const stillLive = renderMeta();
-      await pull(false);
+      if (!state.logLivePaused) {
+        await pull(false);
+      }
       if (!stillLive) stopLogPollTimer();
     }, 2500);
   }

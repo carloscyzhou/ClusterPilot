@@ -174,3 +174,10 @@ class ChangePasswordRequest(BaseModel):
 class McpKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     expires_in_days: Optional[int] = Field(default=None, ge=1, le=3650)
+
+
+class McpKeyUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    expires_at: Optional[float] = Field(default=None)
+    expires_in_days: Optional[int] = Field(default=None, ge=1, le=3650)
+    clear_expiry: bool = Field(default=False)

@@ -326,6 +326,82 @@ def test_personal_mcp_key_and_audit_attribution(client: TestClient):
     assert r_revoked.status_code == 401
 
 
+def test_mcp_key_update_name_and_expiry(client: TestClient):
+    admin_h = _login_headers(client)
+    assert client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "alice", "password": "alice-password", "display_name": "Alice", "role": "member"},
+    ).status_code == 200
+    assert client.post(
+        f"{PREFIX}/api/users",
+        headers=admin_h,
+        json={"username": "charlie", "password": "charlie-password", "display_name": "Charlie", "role": "member"},
+    ).status_code == 200
+
+    alice_h = _login_headers(client, "alice", "alice-password")
+    charlie_h = _login_headers(client, "charlie", "charlie-password")
+
+    r_create = client.post(f"{PREFIX}/api/mcp-keys", headers=alice_h, json={"name": "alice-old"})
+    assert r_create.status_code == 200
+    created = r_create.json()
+    key_id = created["id"]
+    raw_key = created["key"]
+    assert created["expires_at"] is None
+
+    # Another non-admin user cannot edit Alice's key
+    r_forbid = client.post(
+        f"{PREFIX}/api/mcp-keys/{key_id}/update",
+        headers=charlie_h,
+        json={"name": "hijacked"},
+    )
+    assert r_forbid.status_code == 404
+
+    # Rename and set expiry by days
+    r_upd = client.patch(
+        f"{PREFIX}/api/mcp-keys/{key_id}",
+        headers=alice_h,
+        json={"name": "alice-macbook", "expires_in_days": 30},
+    )
+    assert r_upd.status_code == 200
+    body = r_upd.json()
+    assert body["name"] == "alice-macbook"
+    assert body["expires_at"] is not None
+    assert body["expires_at"] > time.time() + 29 * 86400
+
+    # Set expiry into the past -> MCP key should be rejected with 401
+    past_ts = time.time() - 60
+    r_exp = client.post(
+        f"{PREFIX}/api/mcp-keys/{key_id}/update",
+        headers=alice_h,
+        json={"expires_at": past_ts},
+    )
+    assert r_exp.status_code == 200
+    assert r_exp.json()["name"] == "alice-macbook"
+    mcp_h = {"Authorization": f"Bearer {raw_key}"}
+    r_expired_call = client.post(
+        f"{PREFIX}/mcp",
+        headers=mcp_h,
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+    )
+    assert r_expired_call.status_code == 401
+
+    # Clear expiry (back to permanent) -> MCP key works again
+    r_perm = client.post(
+        f"{PREFIX}/api/mcp-keys/{key_id}/update",
+        headers=alice_h,
+        json={"clear_expiry": True},
+    )
+    assert r_perm.status_code == 200
+    assert r_perm.json()["expires_at"] is None
+    r_ok_call = client.post(
+        f"{PREFIX}/mcp",
+        headers=mcp_h,
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    )
+    assert r_ok_call.status_code == 200
+
+
 def test_mcp_stdio_roundtrip(tmp_path: Path):
     env = dict(os.environ)
     env["CLUSTERPILOT_DATA_DIR"] = str(tmp_path / "stdio_data")

@@ -29,6 +29,7 @@ from app.models import (
     ChangePasswordRequest,
     LoginRequest,
     McpKeyCreateRequest,
+    McpKeyUpdateRequest,
     OccupancyActionRequest,
     OccupancyConfig,
     ProxyCreate,
@@ -524,6 +525,61 @@ def create_mcp_key(
         request=request,
     )
     return created
+
+
+@api_router.patch("/api/mcp-keys/{key_id}")
+@api_router.put("/api/mcp-keys/{key_id}")
+@api_router.post("/api/mcp-keys/{key_id}/update")
+def update_mcp_key(
+    key_id: int,
+    payload: McpKeyUpdateRequest,
+    request: Request,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    owner_filter = None if user.get("role") == "admin" else int(user["id"])
+    new_name = payload.name.strip() if payload.name is not None else None
+    if new_name is not None and not new_name:
+        raise HTTPException(status_code=400, detail="密钥名称不能为空")
+
+    update_expires_at = False
+    new_expires_at: Optional[float] = None
+    if payload.clear_expiry:
+        update_expires_at = True
+        new_expires_at = None
+    elif payload.expires_at is not None:
+        if payload.expires_at <= 0:
+            raise HTTPException(status_code=400, detail="无效的过期时间")
+        update_expires_at = True
+        new_expires_at = float(payload.expires_at)
+    elif payload.expires_in_days is not None:
+        update_expires_at = True
+        new_expires_at = time.time() + int(payload.expires_in_days) * 86400
+
+    updated = db.update_mcp_key(
+        key_id=key_id,
+        user_id=owner_filter,
+        name=new_name,
+        expires_at=new_expires_at,
+        update_expires_at=update_expires_at,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="MCP Key 不存在或无权限修改")
+
+    detail_parts = []
+    if new_name is not None:
+        detail_parts.append(f"name={updated['name']}")
+    if update_expires_at:
+        detail_parts.append(f"expires_at={updated['expires_at'] if updated['expires_at'] is not None else 'never'}")
+    audit_web(
+        user,
+        "mcp_key.update",
+        target_type="mcp_key",
+        target_id=key_id,
+        target_name=updated["name"],
+        detail=", ".join(detail_parts),
+        request=request,
+    )
+    return updated
 
 
 @api_router.delete("/api/mcp-keys/{key_id}")
