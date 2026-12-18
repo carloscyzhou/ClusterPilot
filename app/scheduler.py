@@ -109,6 +109,13 @@ def diagnose_unschedulable_task(task: Dict[str, Any], now: Optional[float] = Non
         if not srv:
             return f"指定的目标客机 #{tid} 当前离线或不存在"
         online = [srv]
+    elif task.get("assign_mode") != "colab":
+        # Auto mode only schedules onto non-Colab SSH servers while any SSH node is online;
+        # exclude ephemeral Colab instances (which have release_at=None) so lease-overflow
+        # and hardware-limit diagnostics remain accurate while a Colab instance is running.
+        ssh_online = [s for s in online if str(s.get("provider") or "ssh").lower() != "colab"]
+        if ssh_online:
+            online = ssh_online
 
     max_gpus = 0
     max_single_vram = 0

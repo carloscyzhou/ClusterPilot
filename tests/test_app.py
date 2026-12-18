@@ -973,6 +973,97 @@ def test_colab_idle_auto_stop_and_orphan_release(client, monkeypatch):
     assert all(s["name"] != "colab-t4-race-orphan" for s in db.list_servers())
 
 
+def test_diagnose_unschedulable_ignores_colab_and_colab_cu_fallback(client, monkeypatch):
+    """Regression test:
+    1) An online Colab server (release_at=None) must NOT suppress lease-overflow diagnosis
+       for auto-mode tasks when SSH servers are online.
+    2) A finished Colab task still records non-zero consumed_cu via tier fallback even when
+       account.consumption_rate_hourly is 0.0.
+    """
+    from app import database as db
+    from app import scheduler
+
+    now = time.time()
+    ssh_srv = db.create_server({
+        "name": "ssh-lease-node",
+        "host": "10.0.0.50",
+        "port": 22,
+        "username": "root",
+        "password": "pw",
+        "release_at": now + 3600,  # 60 min remaining
+        "release_buffer_minutes": 10,
+    })
+    db.update_server(ssh_srv["id"], {
+        "status": "online",
+        "last_metrics": {
+            "gpus": [{"index": 0, "name": "NVIDIA A800-SXM4-80GB", "mem_total_mb": 81920, "mem_free_mb": 81920, "util_percent": 0}]
+        },
+    })
+
+    acc = db.upsert_colab_account({"email": "colab-diag@example.com", "display_name": "Diag"})
+    db.update_colab_account(acc["id"], {"current_balance": 100.0, "consumption_rate_hourly": 0.0, "last_synced_at": now})
+    colab_srv = db.create_server({
+        "name": "colab-t4-diag",
+        "host": "colab-runtime",
+        "port": 22,
+        "username": "root",
+        "auth_type": "key",
+        "provider": "colab",
+        "colab_account_id": acc["id"],
+        "colab_endpoint": "ep-diag-01",
+        "colab_accelerator": "T4",
+        "colab_auto_stop_minutes": 2,
+    })
+    db.update_server(colab_srv["id"], {
+        "status": "online",
+        "last_metrics": {
+            "gpus": [{"index": 0, "name": "Tesla T4", "mem_total_mb": 15360, "mem_free_mb": 15360, "util_percent": 0}]
+        },
+    })
+
+    # 1. Auto task exceeding SSH lease must still get lease-overflow diagnosis despite online Colab server
+    diag = scheduler.diagnose_unschedulable_task({
+        "assign_mode": "auto",
+        "gpu_count": 1,
+        "min_gpu_mem_mb": 0,
+        "estimated_duration_minutes": 99999,
+    }, now=now)
+    assert diag is not None
+    assert "租期" in diag
+
+    # 2. Colab task completion records non-zero consumed_cu even if consumption_rate_hourly == 0.0
+    task = db.create_task({
+        "name": "colab-cu-fallback-task",
+        "command": "echo ok",
+        "assign_mode": "colab",
+        "colab_account_id": acc["id"],
+        "colab_accelerator": "T4",
+        "status": "running",
+    })
+    db.update_task(task["id"], {
+        "status": "running",
+        "assigned_server_id": colab_srv["id"],
+        "pid": 12345,
+        "pgid": 12345,
+        "started_at": now - 600.0,  # ran 10 minutes
+        "remote_dir": "/content/clusterpilot_tasks/task_cu",
+    })
+    monkeypatch.setattr(scheduler.ssh_manager, "probe_system_metrics", lambda s: {
+        "cpu_percent": 1.0, "mem_percent": 5.0,
+        "gpus": [{"index": 0, "name": "Tesla T4", "mem_total_mb": 15360, "mem_used_mb": 0, "mem_free_mb": 15360, "util_percent": 0}],
+        "gpu_procs": {},
+    })
+    monkeypatch.setattr(scheduler.ssh_manager, "probe_process_tree", lambda s, pid, pgid, gpu_procs=None: {"alive": False, "paused": False})
+    monkeypatch.setattr(scheduler.ssh_manager, "exec_command", lambda s, cmd, timeout=8: (0, "0\n", ""))
+    monkeypatch.setattr(scheduler, "_sync_colab_account_ccu", lambda a: None)
+
+    scheduler.poll_server(db.get_server(colab_srv["id"], include_password=True))
+    updated = db.get_task(task["id"])
+    assert updated["status"] == "completed"
+    assert updated["consumed_cu"] > 0.0
+
+
+
 def test_colab_instance_visibility_isolated_per_user(client: TestClient):
     from app import database as db
 

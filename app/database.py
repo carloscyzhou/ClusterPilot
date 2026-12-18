@@ -1617,6 +1617,7 @@ def update_task(task_id: int, updates: Dict[str, Any]) -> Optional[Dict[str, Any
         "notes",
         "started_at",
         "finished_at",
+        "consumed_cu",
     ]
     for col in direct:
         if col in updates:
