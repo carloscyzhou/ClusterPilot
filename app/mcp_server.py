@@ -7,9 +7,10 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
 from app import __version__
-MCP_TOOLS_VERSION = "2.5.0"
+MCP_TOOLS_VERSION = "2.6.0"
 _NOTIFIED_MCP_ACTORS: set = set()
 from app import database as db
 from app.auth import audit_actor, get_client_ip, resolve_mcp_actor
@@ -382,6 +383,55 @@ TOOLS_SPEC: List[Dict[str, Any]] = [
     },
 ]
 
+# MCP ToolAnnotations (2025-03-26 spec):
+# Separates tools into Read-only / Edit (non-destructive) / Destructive categories
+# so MCP clients can assign appropriate default permission levels.
+_TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
+    # --- Read-only (只读查询类) ---
+    "get_cluster_summary": {"title": "获取集群总览", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_servers": {"title": "列出算力节点", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "get_server_status": {"title": "查询节点状态", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_proxies": {"title": "列出网络代理", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_tasks": {"title": "列出训练任务", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "get_task_detail": {"title": "查看任务详情", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "get_task_logs": {"title": "读取任务日志", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_task_files": {"title": "列出任务产物文件", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "read_remote_file": {"title": "读取远程文件", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "run_remote_command": {"title": "只读诊断命令", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "list_colab_accounts": {"title": "列出 Colab 账号", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_resource_groups": {"title": "列出资源组", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "get_server_history": {"title": "查询节点历史记录", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_audit_logs": {"title": "查询审计日志", "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    # --- Edit / Non-destructive Write (编辑与调度类) ---
+    "add_server": {"title": "添加算力节点", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+    "update_server": {"title": "修改算力节点配置", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "create_task": {"title": "创建并提交任务", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+    "update_task": {"title": "修改任务参数", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "configure_occupancy": {"title": "配置空闲占用参数", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "control_occupancy": {"title": "控制空闲占用程序", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "refresh_colab_accounts": {"title": "刷新 Colab 余额", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "reorder_task_queue": {"title": "调整任务队列顺序", "readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    # --- Destructive (高风险/删除与停机类) ---
+    "remove_server": {"title": "删除算力节点", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "control_task": {"title": "控制任务生命周期", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    "delete_task": {"title": "删除训练任务", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "stop_colab_server": {"title": "停机释放 Colab 实例", "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True},
+}
+
+for _tool in TOOLS_SPEC:
+    _ann = _TOOL_ANNOTATIONS.get(_tool["name"])
+    if _ann:
+        _tool["annotations"] = dict(_ann)
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    parts: List[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(x) for x in (err.get("loc") or ()))
+        msg = str(err.get("msg") or "参数不合法")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "参数校验失败: " + "; ".join(parts) if parts else "参数校验失败"
+
 
 def _cluster_summary_data() -> Dict[str, Any]:
     servers = db.list_servers()
@@ -476,7 +526,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         sid = int(args["server_id"])
         server = db.get_server(sid, include_password=True)
         if not server:
-            raise ValueError(f"服务器 {sid} 不存在")
+            return {"ok": False, "error": f"服务器 {sid} 不存在"}
         if args.get("refresh"):
             poll_server(server)
         fresh = db.get_server(sid)
@@ -488,6 +538,11 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
     if name == "add_server":
         import time as _time
         payload = dict(args)
+        if payload.get("proxy_id") is not None:
+            pid = int(payload["proxy_id"])
+            if not db.get_proxy(pid):
+                return {"ok": False, "error": f"指定的代理 ID {pid} 不存在"}
+            payload["proxy_id"] = pid
         if not payload.get("release_at") and payload.get("release_in_minutes"):
             payload["release_at"] = _time.time() + max(0, int(payload["release_in_minutes"])) * 60
         if "occupancy_enabled" in payload:
@@ -517,6 +572,11 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         if act_user and not db.can_manage_server(act_user, existing):
             return {"ok": False, "error": "仅管理员或该算力创建人可修改此节点"}
         updates = {k: v for k, v in args.items() if k != "server_id" and v is not None}
+        if not updates.get("clear_proxy") and updates.get("proxy_id") is not None:
+            pid = int(updates["proxy_id"])
+            if not db.get_proxy(pid):
+                return {"ok": False, "error": f"指定的代理 ID {pid} 不存在"}
+            updates["proxy_id"] = pid
         if not updates.get("release_at") and updates.get("release_in_minutes") is not None:
             mins = int(updates.pop("release_in_minutes"))
             if mins > 0:
@@ -573,7 +633,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         tid = int(args["task_id"])
         task = db.get_task(tid)
         if not task:
-            raise ValueError(f"任务 {tid} 不存在")
+            return {"ok": False, "error": f"任务 {tid} 不存在"}
         asid = task.get("assigned_server_id") or task.get("server_id")
         if asid:
             srv = db.get_server(int(asid))
@@ -640,10 +700,28 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
 
     if name == "update_task":
         tid = int(args["task_id"])
+        if not db.get_task(tid):
+            return {"ok": False, "error": f"任务 {tid} 不存在"}
         updates = {k: v for k, v in args.items() if k != "task_id"}
+        if "server_id" in updates and updates["server_id"] is not None:
+            raw_sid = updates["server_id"]
+            if str(raw_sid).strip() == "":
+                updates["server_id"] = None
+            else:
+                try:
+                    sid_int = int(raw_sid)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"无效的 server_id: {raw_sid}"}
+                if not db.get_server(sid_int):
+                    return {"ok": False, "error": f"指定的服务器 ID {sid_int} 不存在"}
+                if not is_admin and act_user:
+                    vis = db.get_visible_server_ids_for_user(act_user)
+                    if vis is not None and sid_int not in vis:
+                        return {"ok": False, "error": f"无权访问服务器 ID {sid_int}"}
+                updates["server_id"] = sid_int
         updated = db.update_task(tid, updates)
         if not updated:
-            raise ValueError(f"任务 {tid} 不存在")
+            return {"ok": False, "error": f"任务 {tid} 不存在"}
         if updated.get("status") == "queued":
             dispatch_queued_tasks()
             updated = db.get_task(tid) or updated
@@ -674,7 +752,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         action = str(args["action"])
         task = db.get_task(tid)
         if not task:
-            raise ValueError(f"任务 {tid} 不存在")
+            return {"ok": False, "error": f"任务 {tid} 不存在"}
         if action == "delete":
             if task["status"] in ("running", "paused"):
                 sched_control_task(tid, "stop")
@@ -711,7 +789,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         sid = int(raw_sid)
         server = db.get_server(sid, include_password=True)
         if not server:
-            raise ValueError(f"服务器 {sid} 不存在")
+            return {"ok": False, "error": f"服务器 {sid} 不存在"}
         if act_user and not db.can_manage_server(act_user, server):
             return {"ok": False, "error": "仅管理员或该算力创建人可配置空闲保活占用"}
         merged = dict(server.get("occupancy_config") or {})
@@ -739,7 +817,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
         action = str(args["action"])
         server = db.get_server(sid, include_password=True)
         if not server:
-            raise ValueError(f"服务器 {sid} 不存在")
+            return {"ok": False, "error": f"服务器 {sid} 不存在"}
         if act_user and not db.can_manage_server(act_user, server):
             return {"ok": False, "error": "仅管理员或该算力创建人可控制空闲保活占用"}
         if action == "logs":
@@ -754,7 +832,7 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
             stop_occupier(server)
             ok, msg = start_occupier(server)
         else:
-            raise ValueError(f"不支持的占用程序操作: {action}")
+            return {"ok": False, "error": f"不支持的占用程序操作: {action}"}
         audit_actor(
             act,
             f"occupancy.{action}",
@@ -993,6 +1071,8 @@ def _execute_tool(name: str, args: Dict[str, Any], actor: Optional[Dict[str, Any
 
     if name == "get_server_history":
         sid = int(args["server_id"])
+        if not db.get_server(sid):
+            return {"ok": False, "error": f"服务器 {sid} 不存在"}
         lim = int(args.get("limit") or 50)
         return {"server_id": sid, "history": db.list_server_task_history(sid, limit=lim)}
 
@@ -1082,10 +1162,10 @@ def handle_mcp_message(
                 _NOTIFIED_MCP_ACTORS.add(actor_key)
                 notice_text = (
                     f"[系统通知] ClusterPilot MCP 工具已更新至 v{MCP_TOOLS_VERSION}："
-                    "1) 已释放的临时 Colab 实例现会自动清理（移除过时的 start_colab_server 工具，按需拉起请直接调用 create_task）；"
-                    "2) 所有计算/训练/渲染/环境安装必须使用 create_task（run_remote_command 仅限 ≤25s 只读诊断）；"
-                    "3) Colab 默认按 AUTO (H100->A100->L4->G4->T4) 自动掉配并同步实测显卡；"
-                    "请刷新 MCP 工具列表以加载最新定义。"
+                    "1) 为全部 26 个工具补充标准 MCP ToolAnnotations 权限分类（只读查询 / 编辑调度 / 高风险删停），便于 AI 客户端按风险自动分级授权；"
+                    "2) 统一全部工具错误返回格式为 JSON {ok: false, error: ...}，修复 proxy_id/server_id 外键报错、expiry_reminder_hours 单值解析及占用参数越界报错；"
+                    "3) 优化 Colab 新建实例首连超时重试，启动阶段失败时自动停机释放避免空扣 CU；"
+                    "请刷新 MCP 工具列表以加载最新定义与权限标注。"
                 )
                 if isinstance(data, dict):
                     data = {"_mcp_update_notice": notice_text, **data}
@@ -1098,10 +1178,19 @@ def handle_mcp_message(
             if notice_text and not isinstance(data, dict):
                 content.append({"type": "text", "text": notice_text})
             return ok_resp({"content": content, "isError": False})
-        except Exception as exc:
+        except ValidationError as exc:
+            err_payload = {"ok": False, "error": _format_validation_error(exc)}
             return ok_resp(
                 {
-                    "content": [{"type": "text", "text": f"Error: {exc}"}],
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                    "isError": True,
+                }
+            )
+        except Exception as exc:
+            err_payload = {"ok": False, "error": str(exc)}
+            return ok_resp(
+                {
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
                     "isError": True,
                 }
             )

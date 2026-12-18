@@ -442,6 +442,7 @@ class SSHManager:
             p_url = (server.get("proxy_url") or (acc.get("proxy_url") if acc else "") or "").strip()
             p_user = (server.get("proxy_username") or (acc.get("proxy_username") if acc else "") or "").strip()
             p_pw = server.get("proxy_password") or (acc.get("proxy_password") if acc else "") or ""
+            colab_timeout = max(SSH_TIMEOUT, 30)
             connect_sock = open_colab_ssh_socket(
                 rt_url,
                 rt_tok,
@@ -449,7 +450,7 @@ class SSHManager:
                 proxy_url=p_url,
                 proxy_username=p_user,
                 proxy_password=p_pw,
-                timeout=SSH_TIMEOUT,
+                timeout=colab_timeout,
             )
             try:
                 client.connect(
@@ -458,9 +459,9 @@ class SSHManager:
                     username=server.get("username") or "root",
                     pkey=pkey,
                     sock=connect_sock,
-                    timeout=SSH_TIMEOUT,
-                    auth_timeout=SSH_TIMEOUT,
-                    banner_timeout=SSH_TIMEOUT,
+                    timeout=colab_timeout,
+                    auth_timeout=colab_timeout,
+                    banner_timeout=colab_timeout,
                     allow_agent=False,
                     look_for_keys=False,
                 )

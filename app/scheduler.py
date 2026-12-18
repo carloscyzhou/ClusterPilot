@@ -441,109 +441,122 @@ def launch_task(task: Dict[str, Any], server: Dict[str, Any], gpu_ids: List[int]
         },
     )
 
-    try:
-        # 1. Immediately stop idle occupancy program so training gets full resources
-        if server.get("occupancy_status") == "running" or server.get("occupancy_pid"):
-            stop_occupier(server)
-        db.update_server(sid, {"idle_since": None})
+    is_colab = str(server.get("provider") or "ssh").lower() == "colab"
+    cmd_timeout = 30 if is_colab else 15
+    max_attempts = 2 if is_colab else 1
+    last_exc: Optional[Exception] = None
 
-        # 2. Prepare remote task directory
-        base_dir = ssh_manager.resolve_remote_path(server, server.get("work_dir", "~/clusterpilot_tasks"))
-        remote_dir = posixpath.join(base_dir, f"task_{tid}")
-        ssh_manager.ensure_remote_dir(server, remote_dir)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            # 1. Immediately stop idle occupancy program so training gets full resources
+            if server.get("occupancy_status") == "running" or server.get("occupancy_pid"):
+                stop_occupier(server)
+            db.update_server(sid, {"idle_since": None})
 
-        # 3. Upload code/script package if provided
-        upload_path = task.get("upload_path") or ""
-        upload_filename = task.get("upload_filename") or ""
-        if upload_path and os.path.isfile(upload_path):
-            remote_file = posixpath.join(remote_dir, upload_filename or os.path.basename(upload_path))
-            ssh_manager.upload_file(server, upload_path, remote_file)
-            extract_cmd = _extract_command_for_file(upload_filename or upload_path, remote_file, remote_dir)
-            if extract_cmd:
-                code, _, err = ssh_manager.exec_command(server, extract_cmd, timeout=60)
-                if code != 0:
-                    raise RuntimeError(f"解压代码包失败: {err.strip()}")
-            elif remote_file.endswith(".sh"):
-                ssh_manager.exec_command(server, f"chmod +x {shlex.quote(remote_file)}", timeout=10)
+            # 2. Prepare remote task directory
+            base_dir = ssh_manager.resolve_remote_path(server, server.get("work_dir", "~/clusterpilot_tasks"))
+            remote_dir = posixpath.join(base_dir, f"task_{tid}")
+            ssh_manager.ensure_remote_dir(server, remote_dir)
 
-        # 4. Create wrapper script _run.sh
-        env_lines: List[str] = []
-        env_vars = dict(task.get("env_vars") or {})
-        if allocated_str:
-            env_vars.setdefault("CUDA_VISIBLE_DEVICES", allocated_str)
-        elif int(task.get("gpu_count", 0)) == 0:
-            env_vars.setdefault("CUDA_VISIBLE_DEVICES", "")
+            # 3. Upload code/script package if provided
+            upload_path = task.get("upload_path") or ""
+            upload_filename = task.get("upload_filename") or ""
+            if upload_path and os.path.isfile(upload_path):
+                remote_file = posixpath.join(remote_dir, upload_filename or os.path.basename(upload_path))
+                ssh_manager.upload_file(server, upload_path, remote_file)
+                extract_cmd = _extract_command_for_file(upload_filename or upload_path, remote_file, remote_dir)
+                if extract_cmd:
+                    code, _, err = ssh_manager.exec_command(server, extract_cmd, timeout=60)
+                    if code != 0:
+                        raise RuntimeError(f"解压代码包失败: {err.strip()}")
+                elif remote_file.endswith(".sh"):
+                    ssh_manager.exec_command(server, f"chmod +x {shlex.quote(remote_file)}", timeout=cmd_timeout)
 
-        for k, v in env_vars.items():
-            if k and k.replace("_", "").isalnum():
-                env_lines.append(f"export {k}={shlex.quote(str(v))}")
+            # 4. Create wrapper script _run.sh
+            env_lines: List[str] = []
+            env_vars = dict(task.get("env_vars") or {})
+            if allocated_str:
+                env_vars.setdefault("CUDA_VISIBLE_DEVICES", allocated_str)
+            elif int(task.get("gpu_count", 0)) == 0:
+                env_vars.setdefault("CUDA_VISIBLE_DEVICES", "")
 
-        exit_file = posixpath.join(remote_dir, "_exit_code")
-        log_file = posixpath.join(remote_dir, "_task.log")
-        run_script_path = posixpath.join(remote_dir, "_run.sh")
+            for k, v in env_vars.items():
+                if k and k.replace("_", "").isalnum():
+                    env_lines.append(f"export {k}={shlex.quote(str(v))}")
 
-        script_lines = [
-            "#!/usr/bin/env bash",
-            f"cd {shlex.quote(remote_dir)}",
-            *env_lines,
-            f"rm -f {shlex.quote(exit_file)}",
-            f"{task['command']}",
-            "EXIT_CODE=$?",
-            f"echo $EXIT_CODE > {shlex.quote(exit_file)}",
-            "exit $EXIT_CODE",
-        ]
-        script_content = "\n".join(script_lines) + "\n"
+            exit_file = posixpath.join(remote_dir, "_exit_code")
+            log_file = posixpath.join(remote_dir, "_task.log")
+            run_script_path = posixpath.join(remote_dir, "_run.sh")
 
-        # Write _run.sh remotely via base64 (zero python3 dependency on worker)
-        b64_script = base64.b64encode(script_content.encode("utf-8")).decode("ascii")
-        write_cmd = (
-            f"printf '%s' {shlex.quote(b64_script)} | base64 -d > {shlex.quote(run_script_path)} && "
-            f"chmod +x {shlex.quote(run_script_path)}"
-        )
-        code, _, err = ssh_manager.exec_command(server, write_cmd, timeout=15)
-        if code != 0:
-            raise RuntimeError(f"写入启动脚本失败: {err.strip()}")
+            script_lines = [
+                "#!/usr/bin/env bash",
+                f"cd {shlex.quote(remote_dir)}",
+                *env_lines,
+                f"rm -f {shlex.quote(exit_file)}",
+                f"{task['command']}",
+                "EXIT_CODE=$?",
+                f"echo $EXIT_CODE > {shlex.quote(exit_file)}",
+                "exit $EXIT_CODE",
+            ]
+            script_content = "\n".join(script_lines) + "\n"
 
-        # 5. Launch detached in a new process group without requiring python3 on the worker
-        q_dir = shlex.quote(remote_dir)
-        q_run = shlex.quote(run_script_path)
-        q_log = shlex.quote(log_file)
-        launch_cmd = (
-            f"cd {q_dir} && "
-            f"if command -v setsid >/dev/null 2>&1; then "
-            f"  nohup setsid bash {q_run} </dev/null > {q_log} 2>&1 & echo $!; "
-            f"else "
-            f"  nohup bash {q_run} </dev/null > {q_log} 2>&1 & echo $!; "
-            f"fi"
-        )
-        code, out, err = ssh_manager.exec_command(server, launch_cmd, timeout=15)
-        if code != 0 or not out.strip().splitlines()[-1].strip().isdigit():
-            raise RuntimeError(f"启动任务失败: {err.strip() or out.strip()}")
+            # Write _run.sh remotely via base64 (zero python3 dependency on worker)
+            b64_script = base64.b64encode(script_content.encode("utf-8")).decode("ascii")
+            write_cmd = (
+                f"printf '%s' {shlex.quote(b64_script)} | base64 -d > {shlex.quote(run_script_path)} && "
+                f"chmod +x {shlex.quote(run_script_path)}"
+            )
+            code, _, err = ssh_manager.exec_command(server, write_cmd, timeout=cmd_timeout)
+            if code != 0:
+                raise RuntimeError(f"写入启动脚本失败: {err.strip()}")
 
-        pid = int(out.strip().splitlines()[-1].strip())
-        db.update_task(
-            tid,
-            {
-                "status": "running",
-                "remote_dir": remote_dir,
-                "pid": pid,
-                "pgid": pid,
-                "started_at": time.time(),
-                "error_message": "",
-            },
-        )
-        return True, f"任务已在 {server['name']} 启动 (PID: {pid}, GPUs: {allocated_str or 'CPU'})"
-    except Exception as exc:
-        logger.exception("Failed to launch task %s", tid)
-        db.update_task(
-            tid,
-            {
-                "status": "failed",
-                "error_message": str(exc),
-                "finished_at": time.time(),
-            },
-        )
-        return False, str(exc)
+            # 5. Launch detached in a new process group without requiring python3 on the worker
+            q_dir = shlex.quote(remote_dir)
+            q_run = shlex.quote(run_script_path)
+            q_log = shlex.quote(log_file)
+            launch_cmd = (
+                f"cd {q_dir} && "
+                f"if command -v setsid >/dev/null 2>&1; then "
+                f"  nohup setsid bash {q_run} </dev/null > {q_log} 2>&1 & echo $!; "
+                f"else "
+                f"  nohup bash {q_run} </dev/null > {q_log} 2>&1 & echo $!; "
+                f"fi"
+            )
+            code, out, err = ssh_manager.exec_command(server, launch_cmd, timeout=cmd_timeout)
+            if code != 0 or not out.strip().splitlines()[-1].strip().isdigit():
+                raise RuntimeError(f"启动任务失败: {err.strip() or out.strip()}")
+
+            pid = int(out.strip().splitlines()[-1].strip())
+            db.update_task(
+                tid,
+                {
+                    "status": "running",
+                    "remote_dir": remote_dir,
+                    "pid": pid,
+                    "pgid": pid,
+                    "started_at": time.time(),
+                    "error_message": "",
+                },
+            )
+            return True, f"任务已在 {server['name']} 启动 (PID: {pid}, GPUs: {allocated_str or 'CPU'})"
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_attempts:
+                logger.warning("Colab launch attempt %s/%s failed for task %s (%s), retrying...", attempt, max_attempts, tid, exc)
+                ssh_manager.close_server(sid)
+                time.sleep(2.5)
+                continue
+            logger.exception("Failed to launch task %s", tid)
+            db.update_task(
+                tid,
+                {
+                    "status": "failed",
+                    "error_message": str(exc),
+                    "finished_at": time.time(),
+                },
+            )
+            return False, str(exc)
+    return False, str(last_exc or "启动任务失败")
 
 
 def _compute_head_reservation(
@@ -759,7 +772,33 @@ def _provision_or_reuse_colab_server(task: Dict[str, Any]) -> Tuple[Optional[Dic
         "occupancy_config": OccupancyConfig(enabled=False).model_dump(),
     })
     full_srv = db.get_server(int(srv["id"]), include_password=True)
+    if full_srv:
+        full_srv["_freshly_provisioned"] = True
     return full_srv, ""
+
+
+def _release_unused_colab_server(server: Dict[str, Any]) -> None:
+    """Stop & delete a freshly provisioned Colab server if launch failed and no active tasks use it."""
+    if not server or str(server.get("provider") or "").lower() != "colab":
+        return
+    sid = int(server["id"])
+    if db.list_active_tasks_on_server(sid):
+        return
+    ep = (server.get("colab_endpoint") or "").strip()
+    acc_id = server.get("colab_account_id")
+    acc = db.get_colab_account(int(acc_id), include_secrets=True) if acc_id else None
+    if ep and acc:
+        try:
+            from app.colab_manager import unassign_colab_runtime
+            def _persist_acc(aid: int, tok: str, exp: float):
+                db.update_colab_account(aid, {"access_token": tok, "token_expires_at": exp})
+            unassign_colab_runtime(acc, ep, persist_cb=_persist_acc)
+            _sync_colab_account_ccu(acc)
+        except Exception as exc:
+            logger.warning("Failed to unassign Colab server %s on launch failure: %s", server.get("name"), exc)
+    ssh_manager.close_server(sid)
+    db.delete_server(sid)
+    logger.info("Auto-released freshly provisioned Colab server %s after launch failure", server.get("name"))
 
 
 def dispatch_queued_tasks() -> int:
@@ -803,6 +842,8 @@ def dispatch_queued_tasks() -> int:
             ok, _ = launch_task(task, colab_srv, gpu_ids)
             if ok:
                 dispatched += 1
+            elif colab_srv.get("_freshly_provisioned"):
+                _release_unused_colab_server(colab_srv)
             continue
 
         reserved_map: Optional[Dict[int, set]] = None
@@ -836,6 +877,8 @@ def dispatch_queued_tasks() -> int:
                         ok, _ = launch_task(task, colab_srv, gpu_ids)
                         if ok:
                             dispatched += 1
+                        elif colab_srv.get("_freshly_provisioned"):
+                            _release_unused_colab_server(colab_srv)
                         continue
             # First blocked task establishes the EASY Backfill head reservation
             if head_reservation is None:

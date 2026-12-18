@@ -700,3 +700,97 @@ def test_diagnostics_command_inference_and_admin_self_guard(client: TestClient):
     res_empty = _execute_tool("create_task", {"name": "t", "command": "echo 1", "assign_mode": "manual"})
     assert res_empty["ok"] is False
     assert "server_id" in res_empty["error"]
+
+
+def test_mcp_annotations_error_unification_and_bugfixes(client: TestClient):
+    admin_h = _login_headers(client)
+    r_key = client.post(f"{PREFIX}/api/mcp-keys", headers=admin_h, json={"name": "qa-mcp"})
+    assert r_key.status_code == 200
+    mcp_h = {"Authorization": f"Bearer {r_key.json()['key']}"}
+
+    def mcp_call(tool_name: str, arguments: dict, req_id: int = 1):
+        resp = client.post(
+            f"{PREFIX}/mcp",
+            headers=mcp_h,
+            json={"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}},
+        )
+        assert resp.status_code == 200
+        body = resp.json()["result"]
+        return json.loads(body["content"][0]["text"]), body.get("isError", False)
+
+    # 1. Verify all tools carry MCP ToolAnnotations (read-only / edit / destructive)
+    r_list = client.post(
+        f"{PREFIX}/mcp",
+        headers=mcp_h,
+        json={"jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {}},
+    )
+    assert r_list.status_code == 200
+    tools = r_list.json()["result"]["tools"]
+    assert len(tools) == 26
+    by_name = {t["name"]: t for t in tools}
+    for t in tools:
+        ann = t.get("annotations")
+        assert isinstance(ann, dict), f"Missing annotations for {t['name']}"
+        for k in ("title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            assert k in ann, f"Missing annotation {k} on {t['name']}"
+    assert by_name["list_servers"]["annotations"]["readOnlyHint"] is True
+    assert by_name["run_remote_command"]["annotations"]["readOnlyHint"] is True
+    assert by_name["update_server"]["annotations"]["readOnlyHint"] is False
+    assert by_name["update_server"]["annotations"]["destructiveHint"] is False
+    assert by_name["delete_task"]["annotations"]["destructiveHint"] is True
+    assert by_name["stop_colab_server"]["annotations"]["destructiveHint"] is True
+
+    # 2. First call injects _mcp_update_notice with v2.6.0; second call does not
+    d1, err1 = mcp_call("list_proxies", {}, req_id=101)
+    assert not err1
+    assert "_mcp_update_notice" in d1
+    assert "v2.6.0" in d1["_mcp_update_notice"]
+    d2, err2 = mcp_call("list_proxies", {}, req_id=102)
+    assert not err2
+    assert "_mcp_update_notice" not in d2
+
+    # 3. BUG-2: scalar expiry_reminder_hours=2 works & normalizes to [2.0]
+    d_add, _ = mcp_call(
+        "add_server",
+        {"name": "scalar-rem-srv", "host": "10.0.0.99", "username": "root", "password": "pw", "expiry_reminder_hours": 2},
+        req_id=103,
+    )
+    assert d_add["ok"] is True
+    sid = d_add["server"]["id"]
+    assert d_add["server"]["expiry_reminder_hours"] == [2.0]
+
+    # 4. BUG-1: non-existent proxy_id in add_server / update_server and server_id in update_task return clean JSON
+    d_bad_add, _ = mcp_call(
+        "add_server",
+        {"name": "bad-proxy-srv", "host": "10.0.0.98", "username": "root", "password": "pw", "proxy_id": 99999},
+        req_id=104,
+    )
+    assert d_bad_add["ok"] is False
+    assert "99999" in d_bad_add["error"]
+
+    d_bad_upd, _ = mcp_call("update_server", {"server_id": sid, "proxy_id": 99999}, req_id=105)
+    assert d_bad_upd["ok"] is False
+    assert "99999" in d_bad_upd["error"]
+
+    d_task, _ = mcp_call("create_task", {"name": "upd-test", "command": "echo hi", "auto_start": False}, req_id=106)
+    tid = d_task["task"]["id"]
+    d_bad_tupd, _ = mcp_call("update_task", {"task_id": tid, "server_id": 99999}, req_id=107)
+    assert d_bad_tupd["ok"] is False
+    assert "99999" in d_bad_tupd["error"]
+
+    # 5. BUG-2: configure_occupancy out-of-range returns clean Chinese JSON error (not raw Pydantic traceback)
+    d_occ_err, is_err = mcp_call("configure_occupancy", {"gpu_memory_ratio": 2.0}, req_id=108)
+    assert is_err is True
+    assert d_occ_err["ok"] is False
+    assert "参数校验失败" in d_occ_err["error"]
+    assert "gpu_memory_ratio" in d_occ_err["error"]
+
+    # 6. BUG-3: non-existent server_id in get_server_status / control_occupancy / get_server_history returns JSON
+    for tool_name, tool_args in (
+        ("get_server_status", {"server_id": 99999}),
+        ("control_occupancy", {"server_id": 99999, "action": "logs"}),
+        ("get_server_history", {"server_id": 99999}),
+    ):
+        d_nf, _ = mcp_call(tool_name, tool_args, req_id=109)
+        assert d_nf["ok"] is False
+        assert "99999" in d_nf["error"]

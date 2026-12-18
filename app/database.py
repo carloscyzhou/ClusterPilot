@@ -1179,6 +1179,42 @@ def delete_colab_account(account_id: int) -> bool:
 
 # ---------------- Servers ----------------
 
+def _normalize_reminder_hours(raw: Any, default: Optional[List[float]] = None) -> List[float]:
+    if raw is None:
+        return list(default) if default is not None else [24]
+    if isinstance(raw, bool):
+        raise ValueError("expiry_reminder_hours 必须为数字列表或正数，不能为布尔值")
+    if isinstance(raw, (int, float)):
+        items: List[Any] = [raw]
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            items = []
+        elif s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                items = parsed if isinstance(parsed, list) else [parsed]
+            except Exception as exc:
+                raise ValueError(f"expiry_reminder_hours 格式无效: {raw}") from exc
+        else:
+            items = [x.strip() for x in s.split(",") if x.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        raise ValueError(f"expiry_reminder_hours 必须为数字列表或单个正数，收到: {type(raw).__name__}")
+    out = set()
+    for h in items:
+        if isinstance(h, bool):
+            raise ValueError("expiry_reminder_hours 不能包含布尔值")
+        try:
+            v = float(h)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"expiry_reminder_hours 包含无效数值: {h}") from exc
+        if v > 0:
+            out.add(round(v, 2))
+    return sorted(out, reverse=True)
+
+
 def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
     now = _now()
     occ_cfg = data.get("occupancy_config")
@@ -1246,9 +1282,7 @@ def create_server(data: Dict[str, Any]) -> Dict[str, Any]:
                 int(data.get("colab_auto_stop_minutes", 2)),
                 data.get("owner_user_id"),
                 str(data.get("owner_username") or ""),
-                json.dumps(
-                    sorted({round(float(h), 2) for h in (data["expiry_reminder_hours"] if data.get("expiry_reminder_hours") is not None else [24]) if float(h) > 0}, reverse=True)
-                ),
+                json.dumps(_normalize_reminder_hours(data.get("expiry_reminder_hours"), default=[24])),
                 now,
                 now,
                 now,
@@ -1352,7 +1386,7 @@ def update_server(server_id: int, updates: Dict[str, Any]) -> Optional[Dict[str,
         fields.append("expiry_notified_hours_json = '[]'")
 
     if "expiry_reminder_hours" in updates and updates["expiry_reminder_hours"] is not None:
-        cleaned = sorted({round(float(h), 2) for h in updates["expiry_reminder_hours"] if float(h) > 0}, reverse=True)
+        cleaned = _normalize_reminder_hours(updates["expiry_reminder_hours"], default=[])
         fields.append("expiry_reminder_hours_json = ?")
         values.append(json.dumps(cleaned))
     if "expiry_notified_hours" in updates and updates["expiry_notified_hours"] is not None:
